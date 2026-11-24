@@ -1,0 +1,36 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "vite-ui",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "vite",
+        "--port=3000"
+      ],
+      "port": 3000
+    },
+    {
+      "name": "license-admin",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "license-server",
+        "run",
+        "dev"
+      ],
+      "port": 8799
+    },
+    {
+      "name": "dist-preview",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "vite",
+        "preview",
+        "--port=4173",
+        "--strictPort"
+      ],
+      "port": 4173
+    }
+  ]
+}

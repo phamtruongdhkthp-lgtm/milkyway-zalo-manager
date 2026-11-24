@@ -1,0 +1,37 @@
+# ===== KHÔNG BAO GIỜ đưa lên GitHub =====
+# Khoá bí mật, mật khẩu, phiên đăng nhập
+secrets/
+**/secrets/
+license-server/.secrets/
+**/.dev.vars
+.env*
+!.env.example
+*.pem
+!license-server/license-public-key.pem
+
+# Dữ liệu khách, tài khoản Zalo, nhật ký
+data/
+**/data/
+logs/
+*.log
+
+# File build / file lớn (exe tải qua https://zalo.phamtruong.pro.vn/download)
+node_modules/
+dist/
+build/
+release/
+coverage/
+license-server/public/dl/
+license-server/.wrangler/
+**/.wrangler/
+*.exe
+*.7z
+*.blockmap
+
+# Rác hệ điều hành / trình soạn thảo
+.DS_Store
+Thumbs.db
+*.tmp
+
+# Ảnh chụp/nháp của công cụ AI cũ
+.aistudio/

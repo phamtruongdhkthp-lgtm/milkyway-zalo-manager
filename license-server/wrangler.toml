@@ -1,0 +1,38 @@
+name = "milkyway-zalo"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Tên miền riêng: Cloudflare tự tạo bản ghi DNS cho subdomain này
+routes = [{ pattern = "zalo.phamtruong.pro.vn", custom_domain = true }]
+
+[assets]
+directory = "public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/download", "/download/"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "milkyway-license"
+database_id = "08453987-3725-4a39-ba4d-b697949ac5a5"
+migrations_dir = "migrations"
+
+# Sao lưu cơ sở dữ liệu khách hàng (giữ 8 bản gần nhất)
+[[kv_namespaces]]
+binding = "BACKUPS"
+id = "5fb9be65affa4486a9e8ce541aad49ab"
+
+# Tự sao lưu mỗi tuần: 2 giờ sáng thứ Hai giờ Việt Nam (19:00 Chủ nhật giờ quốc tế)
+[triggers]
+crons = ["0 19 * * SUN"]
+
+# Giới hạn tần suất gọi máy chủ theo địa chỉ mạng
+[[ratelimits]]
+name = "RL_AUTH"
+namespace_id = "7101"
+simple = { limit = 12, period = 60 }
+
+[[ratelimits]]
+name = "RL_API"
+namespace_id = "7102"
+simple = { limit = 90, period = 60 }

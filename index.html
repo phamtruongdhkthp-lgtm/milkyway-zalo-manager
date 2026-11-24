@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="vi" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MILKYWAY ZALO MANAGER</title>
+    <meta name="description" content="Phần mềm quản lý đa tài khoản Zalo, tự động hóa kết bạn, nhắn tin chăm sóc khách hàng và CRM với giao diện Milkyway Glassmorphism cao cấp." />
+    <!-- Asynchronous non-blocking font loading -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap">
+    <style>
+      body {
+        font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        background-color: #060814;
+        color: #f8fafc;
+        overflow-x: hidden;
+        margin: 0;
+        padding: 0;
+      }
+      code, pre, .font-mono {
+        font-family: 'JetBrains Mono', monospace;
+      }
+    </style>
+  </head>
+  <body class="bg-[#060814] text-slate-100 antialiased selection:bg-[#D4AF37]/30 selection:text-amber-200">
+    <div id="root">
+      <!-- Instant Splash Screen to completely eliminate black screen on startup -->
+      <div id="splash-loader" style="position:fixed;inset:0;background-color:#060814;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:99999;font-family:system-ui,-apple-system,sans-serif;">
+        <div style="width:60px;height:60px;border-radius:18px;background:linear-gradient(135deg,#D4AF37,#b8860b);display:flex;align-items:center;justify-content:center;box-shadow:0 0 35px rgba(212,175,55,0.45);margin-bottom:18px;">
+          <span style="font-size:26px;font-weight:900;color:#000;font-family:sans-serif;">Z</span>
+        </div>
+        <div style="font-size:17px;font-weight:800;letter-spacing:1px;color:#f8fafc;margin-bottom:8px;">
+          MILKYWAY ZALO MANAGER
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:#94a3b8;">
+          <div style="width:14px;height:14px;border:2px solid #D4AF37;border-top-color:transparent;border-radius:50%;animation:splash-spin 0.7s linear infinite;"></div>
+          <span>Đang nạp hệ thống...</span>
+        </div>
+        <style>
+          @keyframes splash-spin { to { transform: rotate(360deg); } }
+        </style>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

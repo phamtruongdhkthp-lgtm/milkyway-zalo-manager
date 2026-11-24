@@ -1,0 +1,8 @@
+{
+  "name": "zalo-personal-automation-skill-runtime",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "zca-js": "^2.1.2"
+  }
+}
