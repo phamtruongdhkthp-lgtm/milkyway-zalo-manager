@@ -32,7 +32,7 @@ import {
   Link as LinkIcon
 } from 'lucide-react';
 import { confirmBigSend, formatDuration } from '../../utils/sendGuard';
-import AttachmentPicker, { PickedFile } from '../AttachmentPicker';
+import AttachmentPicker, { PickedFile, useKeepAttachments, missingFilesAlert } from '../AttachmentPicker';
 import SendProgressPanel from '../SendProgressPanel';
 import { useApp } from '../../context/AppContext';
 import { downloadTxtFile, buildReportTxt, hiddenSourceLabel } from '../../utils/txtFormat';
@@ -43,19 +43,7 @@ import { uidLine } from '../../utils/phoneValidator';
 import { useProgressJob } from '../../utils/progressBus';
 import SkipSentControl, { useSkipSentDays, formatSentBefore, formatLedgerDate } from '../SkipSentControl';
 
-// Giữ giá trị qua các lần mở app (lưu trong máy)
-function usePersisted<T>(key: string, initial: T): [T, (v: T | ((p: T) => T)) => void] {
-  const fullKey = 'milkyway_zalo_v2_' + key;
-  const [val, setVal] = useState<T>(() => {
-    try { const raw = localStorage.getItem(fullKey); return raw === null ? initial : (JSON.parse(raw) as T); } catch { return initial; }
-  });
-  const set = (v: T | ((p: T) => T)) => setVal(prev => {
-    const next = typeof v === 'function' ? (v as (p: T) => T)(prev) : v;
-    try { localStorage.setItem(fullKey, JSON.stringify(next)); } catch {}
-    return next;
-  });
-  return [val, set];
-}
+import { usePersisted } from '../../utils/usePersisted';
 
 export const GroupMessagingView: React.FC = () => {
   const { 
@@ -77,7 +65,8 @@ export const GroupMessagingView: React.FC = () => {
   const [groupDelaySeconds, setGroupDelaySeconds] = usePersisted<number>('grp_delay', 30);
   const [groupMaxPerDay, setGroupMaxPerDay] = usePersisted<number>('grp_max_per_day', 30);
 
-  const [selectedGroupId, setSelectedGroupId] = useState<string>(groups[0]?.id || '');
+  const [savedGroupId, setSelectedGroupId] = usePersisted<string>('grp_selected_group', groups[0]?.id || '');
+  const selectedGroupId = groups.some(g => g.id === savedGroupId) ? savedGroupId : (groups[0]?.id || '');
   // Lọc danh sách nhóm theo tài khoản / tên / trạng thái (tài khoản đã chọn được nhớ cho lần sau)
   const GROUP_ACC_FILTER_KEY = 'milkyway_zalo_v2_group_acc_filter';
   const [groupAccFilter, setGroupAccFilterState] = useState<string>(() => {
@@ -88,7 +77,7 @@ export const GroupMessagingView: React.FC = () => {
     try { localStorage.setItem(GROUP_ACC_FILTER_KEY, v); } catch {}
   };
   const [groupNameQuery, setGroupNameQuery] = useState<string>('');
-  const [groupStatusFilter, setGroupStatusFilter] = useState<'all' | 'unscanned' | 'scanned' | 'hidden' | 'watched'>('all');
+  const [groupStatusFilter, setGroupStatusFilter] = usePersisted<'all' | 'unscanned' | 'scanned' | 'hidden' | 'watched'>('grp_status_filter', 'all');
   const groupAccIds = Array.from(new Set(groups.map(g => g.accountId).filter(Boolean)));
   const accFilterValid = groupAccFilter === 'all' || groupAccIds.includes(groupAccFilter);
   const effectiveAccFilter = accFilterValid ? groupAccFilter : 'all';
@@ -111,10 +100,10 @@ export const GroupMessagingView: React.FC = () => {
 
   // Filters
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [filterOnlyNotFriends, setFilterOnlyNotFriends] = useState<boolean>(false);
-  const [filterExcludeAdmins, setFilterExcludeAdmins] = useState<boolean>(false);
-  const [filterExcludeOptOut, setFilterExcludeOptOut] = useState<boolean>(true);
-  const [filterOnlyHiddenDiscovered, setFilterOnlyHiddenDiscovered] = useState<boolean>(false);
+  const [filterOnlyNotFriends, setFilterOnlyNotFriends] = usePersisted<boolean>('grp_f_not_friends', false);
+  const [filterExcludeAdmins, setFilterExcludeAdmins] = usePersisted<boolean>('grp_f_no_admins', false);
+  const [filterExcludeOptOut, setFilterExcludeOptOut] = usePersisted<boolean>('grp_f_no_optout', true);
+  const [filterOnlyHiddenDiscovered, setFilterOnlyHiddenDiscovered] = usePersisted<boolean>('grp_f_hidden_only', false);
 
   // Message & Friend Request Templates
   const friendRequestRef = useRef<HTMLTextAreaElement>(null);
@@ -131,10 +120,11 @@ export const GroupMessagingView: React.FC = () => {
   // Campaign execution states
   const [rawSelectedIds, setSelectedMemberIds] = useState<string[]>([]);
   // Tài khoản gửi: mặc định là tài khoản đang ở trong nhóm; anh chọn thêm/bớt thì giữ theo lựa chọn của anh
-  const [selectedSenderAccountIds, setSelectedSenderAccountIds] = useState<string[]>([]);
-  const [senderTouched, setSenderTouched] = useState(false);
+  const [selectedSenderAccountIds, setSelectedSenderAccountIds] = usePersisted<string[]>('grp_sender_ids', []);
+  const [senderTouched, setSenderTouched] = usePersisted<boolean>('grp_sender_touched', false);
   // File đính kèm (ảnh/video/tài liệu) gửi kèm tin nhắn
   const [attachments, setAttachments] = usePersisted<PickedFile[]>('grp_attachments', []);
+  useKeepAttachments(attachments, setAttachments, names => addLog('warning', 'File đính kèm không còn trên máy', `Đã bỏ ${names.length} file vì đã bị xoá/đổi chỗ: ${names.join(', ')}. Chọn lại nếu cần.`));
   const [skipFriends, setSkipFriends] = usePersisted<boolean>('grp_skip_friends', false);
   // Sổ đã gửi (lõi app): ai đã được nhắn tin / gửi kết bạn, qua mọi tài khoản, qua nhiều ngày
   const [skipSentDays, setSkipSentDays] = useSkipSentDays('grp_skip_sent_days');
@@ -554,9 +544,16 @@ export const GroupMessagingView: React.FC = () => {
     const doneUids = new Set<string>();
     let okCount = 0, failCount = 0, skippedCount = 0;
     let stoppedReason = '';
+    let missingErr = '';
+    let blockedErr = '';
 
     for (let i = 0; i < targets.length; i++) {
-      if (stopExecRef.current) { stoppedReason = 'Đã dừng theo yêu cầu'; break; }
+      if (stopExecRef.current) {
+        stoppedReason = blockedErr ? 'Dừng vì tài khoản gửi bị Zalo hạn chế' : missingErr ? 'Dừng vì thiếu file đính kèm' : 'Đã dừng theo yêu cầu';
+        if (blockedErr) { addLog('error', 'Tài khoản bị Zalo hạn chế', `${blockedErr}. Đã dừng chiến dịch nhóm.`); setTimeout(() => alert(`Zalo đang hạn chế tài khoản gửi:\n${blockedErr}\n\nĐã DỪNG chiến dịch nhóm. Nên nghỉ tài khoản này 1–2 ngày hoặc bỏ chọn tài khoản này rồi chạy lại.`), 0); }
+        else if (missingErr) setTimeout(() => alert(missingFilesAlert(missingErr)), 0);
+        break;
+      }
       const member = targets[i];
       const uid = String(member.zaloId || member.id.replace('mem-', ''));
       if (doneUids.has(uid)) continue;
@@ -587,7 +584,9 @@ export const GroupMessagingView: React.FC = () => {
         const frMsg = renderPersonalizedMessage(friendRequestTemplate.replace(/\{nhom_zalo\}/g, groupName), vars, i);
         try {
           const r = await api.sendFriendRequest({ accountId: senderAccId, uid, uidOwner: owner, name: member.name, message: frMsg, skipSentDays: skipSentAtLaunch, ...(campaignMode === 'friend_request' && filesAtLaunch.length ? { attachments: filesAtLaunch } : {}) });
-          if (noteSkip(r) && r?.skippedSent) { frOk = null; notes.push(formatSentBefore(r, accountsRef.current)); }
+          if (r?.status === 'missing_files') { stopExecRef.current = true; missingErr = String(r.error || ''); frOk = false; notes.push('Chưa gửi: thiếu file đính kèm'); }
+          else if (r?.status === 'account_blocked') { blockedErr = `${accountsRef.current.find(a => a.id === senderAccId)?.name || senderAccId}: ${r.error || ''}`; stopExecRef.current = true; frOk = false; notes.push('Chưa gửi: tài khoản gửi bị Zalo hạn chế'); }
+          else if (noteSkip(r) && r?.skippedSent) { frOk = null; notes.push(formatSentBefore(r, accountsRef.current)); }
           else if (r?.status === 'success') { frOk = true; sentSomething = true; notes.push('Đã gửi lời mời KB'); bumpAccountCounter(senderAccId, 'todaySentInvites'); recordContactTouch({ uid, friendStatus: 'pending', accountId: senderAccId }); }
           else if (r?.status === 'already_sent') { frOk = true; notes.push(r.error || 'Đã là bạn bè'); }
           else { frOk = false; notes.push(`Kết bạn: ${r?.error || 'Thất bại'}`); }
@@ -598,7 +597,9 @@ export const GroupMessagingView: React.FC = () => {
         const chatMsg = renderPersonalizedMessage(messageContent.replace(/\{nhom_zalo\}/g, groupName), vars, i);
         try {
           const r = await api.sendCampaignMessage({ accountId: senderAccId, uid, uidOwner: owner, name: member.name, message: chatMsg, attachments: filesAtLaunch, runId: campId, skipFriends: skipFriendsAtLaunch, skipSentDays: skipSentAtLaunch });
-          if (noteSkip(r) && r?.skippedSent) { msgOk = null; notes.push(formatSentBefore(r, accountsRef.current)); }
+          if (r?.status === 'missing_files') { stopExecRef.current = true; missingErr = String(r.error || ''); msgOk = false; notes.push('Chưa gửi: thiếu file đính kèm'); }
+          else if (r?.status === 'account_blocked') { blockedErr = `${accountsRef.current.find(a => a.id === senderAccId)?.name || senderAccId}: ${r.error || ''}`; stopExecRef.current = true; msgOk = false; notes.push('Chưa gửi: tài khoản gửi bị Zalo hạn chế'); }
+          else if (noteSkip(r) && r?.skippedSent) { msgOk = null; notes.push(formatSentBefore(r, accountsRef.current)); }
           else if (r?.status === 'success') { msgOk = true; sentSomething = true; notes.push('Đã gửi tin nhắn' + (filesAtLaunch.length ? ` + ${r?.attachmentsSent || 0}/${filesAtLaunch.length} file` : '') + (r?.attachmentError ? ` (lỗi file: ${r.attachmentError})` : '')); bumpAccountCounter(senderAccId, 'todaySentMessages'); recordContactTouch({ uid, accountId: senderAccId }); }
           else if (r?.status === 'already_sent') { msgOk = r?.skippedFriend ? (frOk ?? false) : false; notes.push(r?.skippedFriend ? 'Bỏ qua tin nhắn: đã là bạn bè' : 'Bỏ qua: người này đã nhận tin trong lượt chạy này'); }
           else { msgOk = false; notes.push(`Gửi tin: ${r?.error || 'Thất bại'}`); }
@@ -1452,10 +1453,10 @@ export const GroupMessagingView: React.FC = () => {
               <div className="text-xs text-slate-300 space-y-1.5 flex-1 min-w-0">
                 <div className="flex items-center justify-between">
                   <span>Giãn cách giữa mỗi người:</span>
-                  <span className="font-bold text-[#D4AF37] font-mono">{groupDelaySeconds} giây / người</span>
+                  <span className="font-bold text-[#D4AF37] font-mono">{groupDelaySeconds} giây / người{groupDelaySeconds >= 60 ? ` (≈ ${Math.floor(groupDelaySeconds / 60)} phút${groupDelaySeconds % 60 ? ` ${groupDelaySeconds % 60}s` : ""})` : ""}</span>
                 </div>
                 <input
-                  type="range" min={10} max={180} step={5} value={groupDelaySeconds}
+                  type="range" min={10} max={300} step={5} value={groupDelaySeconds}
                   onChange={e => setGroupDelaySeconds(Number(e.target.value))}
                   disabled={isExecuting}
                   className="w-full accent-[#D4AF37] cursor-pointer"

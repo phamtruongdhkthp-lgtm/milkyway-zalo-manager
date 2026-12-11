@@ -1,9 +1,10 @@
 // Thư viện dùng chung cho API bản quyền Milkyway Zalo Manager (Cloudflare Pages Functions + D1)
 
 export const PLANS = {
-  basic: { name: 'Cơ bản', max_devices: 1, max_zalo: 10 },
-  pro: { name: 'Chuyên nghiệp', max_devices: 2, max_zalo: 30 },
-  agency: { name: 'Đại lý', max_devices: 5, max_zalo: 100 },
+  // ai_replies: số lần AI soạn trả lời mỗi tháng; ai_images: số ảnh AI mô tả mỗi tháng
+  basic: { name: 'Cơ bản', max_devices: 1, max_zalo: 10, ai_replies: 1000, ai_images: 300 },
+  pro: { name: 'Chuyên nghiệp', max_devices: 2, max_zalo: 30, ai_replies: 5000, ai_images: 1000 },
+  agency: { name: 'Đại lý', max_devices: 5, max_zalo: 100, ai_replies: 20000, ai_images: 3000 },
 };
 
 export const DAY = 86400000;

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { usePersisted } from '../../utils/usePersisted';
 import { 
   ScrollText, 
   Search, 
@@ -16,7 +17,7 @@ import { useApp } from '../../context/AppContext';
 export const AuditLogView: React.FC = () => {
   const { logs, clearLogs } = useApp();
   const [searchQuery, setSearchQuery] = useState('');
-  const [levelFilter, setLevelFilter] = useState('all');
+  const [levelFilter, setLevelFilter] = usePersisted<string>('log_level_filter', 'all');
 
   const filteredLogs = logs.filter(l => {
     if (levelFilter !== 'all' && l.level !== levelFilter) return false;

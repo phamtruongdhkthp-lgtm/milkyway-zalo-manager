@@ -16,6 +16,8 @@ import { GroupMessagingView } from './components/modules/GroupMessagingView';
 import { CustomerCrmView } from './components/modules/CustomerCrmView';
 import { AuditLogView } from './components/modules/AuditLogView';
 import { SettingsAndPackagingView } from './components/modules/SettingsAndPackagingView';
+import { AiAssistantView } from './components/modules/AiAssistantView';
+import { GroupRelayView } from './components/modules/GroupRelayView';
 import { ChatHost } from './components/ChatHost';
 import { GroupWatcher } from './components/GroupWatcher';
 import { FloatingProgress } from './components/FloatingProgress';
@@ -53,6 +55,8 @@ const MainLayout: React.FC = () => {
             {mounted('messaging') && <div hidden={activeTab !== 'messaging'}><MessagingCampaignView /></div>}
             {mounted('group_messaging') && <div hidden={activeTab !== 'group_messaging'}><GroupMessagingView /></div>}
             {activeTab === 'crm' && <CustomerCrmView />}
+            {activeTab === 'ai_assistant' && <AiAssistantView />}
+            {activeTab === 'group_relay' && <GroupRelayView />}
             {activeTab === 'logs' && <AuditLogView />}
             {activeTab === 'settings' && <SettingsAndPackagingView />}
           </div>

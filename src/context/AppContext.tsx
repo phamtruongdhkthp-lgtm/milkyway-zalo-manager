@@ -11,6 +11,8 @@ export type NavTab =
   | 'messaging'
   | 'group_messaging'
   | 'crm'
+  | 'ai_assistant'
+  | 'group_relay'
   | 'logs'
   | 'settings';
 
@@ -172,7 +174,12 @@ export function normalizeContacts(list: Contact[]): Contact[] {
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  // Mở lại app thì về đúng màn hình đang dùng lần trước
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    const ok: NavTab[] = ['dashboard', 'accounts', 'friend_requests', 'messaging', 'group_messaging', 'crm', 'ai_assistant', 'group_relay', 'logs', 'settings'];
+    try { const s = localStorage.getItem(STORAGE_KEY_PREFIX + 'active_tab') as NavTab; return ok.includes(s) ? s : 'dashboard'; } catch { return 'dashboard'; }
+  });
+  useEffect(() => { try { localStorage.setItem(STORAGE_KEY_PREFIX + 'active_tab', activeTab); } catch {} }, [activeTab]);
   const [pendingRecipients, setPendingRecipients] = useState<{ target: 'messaging' | 'friend_requests'; text: string; count: number } | null>(null);
   const [galaxyBrightness, setGalaxyBrightness] = useState<number>(() => {
     try {

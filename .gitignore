@@ -20,6 +20,7 @@ node_modules/
 dist/
 build/
 release/
+release-tmp*/
 coverage/
 license-server/public/dl/
 license-server/.wrangler/

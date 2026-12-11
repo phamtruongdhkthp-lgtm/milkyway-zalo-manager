@@ -1,0 +1,104 @@
+HƯỚNG DẪN CÀI SHEET CHUẨN LỊCH PHÒNG (Milkyway Zalo Manager từ bản 1.0.60)
+=========================================================================
+
+Ý TƯỞNG
+-------
+- Mỗi tòa có 1 sheet lịch gốc, mỗi tòa một kiểu. Anh vẫn tô lịch ở SHEET GỐC như bình thường.
+- Tool con "Đồng bộ sheet chuẩn" (cửa sổ riêng trong app) đọc sheet gốc từng tòa, hiểu bố cục
+  (tự nhận, hoặc cho AI học), rồi ghi tất cả vào 1 SHEET CHUẨN duy nhất.
+- Tool Zalo chỉ đọc SHEET CHUẨN để tư vấn khách (mọi tòa, mọi tài khoản Zalo).
+- Khách cọc xong, người xác nhận bill trả lời "ok" -> tool tự ghi vào trang "Đặt qua Zalo" và
+  tô đỏ (chữ Z) các đêm đó trên sheet chuẩn, rồi nhắn lại cho người xác nhận kết quả.
+- Miễn phí: dùng Google Sheet + Apps Script của chính tài khoản Google của anh.
+
+
+PHẦN A. TẠO SHEET CHUẨN (làm 1 lần, khoảng 10 phút)
+---------------------------------------------------
+1. Vào sheets.google.com -> tạo bảng tính TRỐNG mới. Đặt tên, vd "Sheet chuẩn lịch phòng".
+
+2. Trên thanh menu của sheet: Tiện ích mở rộng -> Apps Script.
+   - Xoá hết chữ có sẵn trong ô soạn thảo (function myFunction...).
+   - Mở file  sheet-chuan\MilkywaySheetChuan.gs  (em gửi kèm) bằng Notepad -> Ctrl+A, Ctrl+C
+     -> quay lại Apps Script -> Ctrl+V.
+   - Bấm biểu tượng ĐĨA MỀM (Lưu dự án).
+
+3. Chạy khởi tạo:
+   - Ở thanh trên cùng của Apps Script, ô chọn hàm -> chọn  khoiTao  -> bấm  Chạy.
+   - Google hỏi cấp quyền: Xem xét quyền -> chọn tài khoản Google của anh
+     -> "Nâng cao" -> "Đi tới ... (không an toàn)" -> Cho phép.
+     (Báo "không an toàn" vì script do anh tự tạo, chưa gửi Google duyệt. Script chỉ đọc/ghi
+      chính bảng tính này.)
+   - Quay lại tab Google Sheet: đã có các trang Căn hộ, Đặt qua Zalo, Nguồn, Hướng dẫn
+     và một hộp báo "Mật khẩu ghi: ...." -> chép mật khẩu này lại.
+     (Quên thì: tải lại trang sheet -> menu Milkyway -> Xem mật khẩu ghi.)
+
+4. Triển khai thành ứng dụng web (để app đọc/ghi được):
+   - Trong Apps Script: nút Triển khai (góc trên phải) -> Tùy chọn triển khai mới.
+   - Bấm bánh răng cạnh "Chọn loại" -> Ứng dụng web.
+       Mô tả: Milkyway
+       Thực thi dưới dạng: TÔI (email của anh)
+       Người có quyền truy cập: BẤT KỲ AI
+   - Triển khai -> chép "URL ứng dụng web" (dạng https://script.google.com/macros/s/..../exec).
+   "Bất kỳ ai" chỉ nghĩa là app gọi được mà không cần đăng nhập; không có mật khẩu ghi thì
+   không ai đọc/ghi được.
+
+5. (Tuỳ chọn) Chia sẻ sheet để người khác xem: nút Chia sẻ -> "Bất kỳ ai có đường liên kết"
+   -> Người xem. Chép link sheet (link docs.google.com/spreadsheets/...).
+
+
+PHẦN B. DÁN VÀO APP
+-------------------
+1. Mở app -> Trợ lý AI -> chọn 1 tài khoản Zalo -> thẻ Lịch phòng -> bấm
+   "Mở tool đồng bộ sheet chuẩn" (mở cửa sổ riêng).
+2. Mục 1 "Kết nối sheet chuẩn":
+   - Dán URL ứng dụng web (bước A4), mật khẩu ghi (bước A3), link xem sheet (bước A5).
+   - Bấm "Lưu và thử kết nối" -> thấy "Đã kết nối".
+   - Chọn tự đọc lại sheet gốc mỗi 15 phút / 30 phút / 1 / 3 / 6 tiếng.
+3. Mục 2 "Thêm tòa": nhập tên tòa (vd À la carte) + link sheet gốc của tòa -> "Thêm và đọc thử".
+   - Sheet gốc phải chia sẻ "Bất kỳ ai có đường liên kết đều xem được".
+   - Đọc thử đúng (đúng mã căn, đúng ngày có khách) -> bấm "Đồng bộ ngay" ở tòa đó.
+   - Đọc sai / báo "không tự nhận ra bố cục" -> bấm "AI học cách đọc" -> "Cho AI học"
+     (30–60 giây). Xem bảng AI đọc được, đúng thì bấm "Đúng rồi, dùng công thức này".
+     Sai thì ghi gợi ý (vd "ô tô vàng là đang dọn, không phải có khách") rồi cho AI học lại.
+   - Mỗi tòa làm 1 lần. Sau này sheet gốc đổi bố cục (thêm/bớt cột) mà app báo
+     "Bố cục sheet gốc đã đổi" -> bấm "AI học lại".
+4. Tool Zalo: thẻ Lịch phòng của TỪNG tài khoản Zalo -> "Nguồn lịch" chọn
+   "Sheet chuẩn (chung mọi tòa)". Phần "AI đang thấy lịch như sau" hiện đủ các tòa.
+   Quy trình chốt phòng, người xác nhận bill, tiền cộng thêm, Tết... giữ như cũ cho từng tài khoản.
+
+
+PHẦN C. HẰNG NGÀY
+-----------------
+- Anh/nhân viên vẫn tô lịch trên SHEET GỐC từng tòa như cũ. Tool con tự chép sang sheet chuẩn.
+- KHÔNG sửa tay trang "Căn hộ" và các trang "Lịch YYYY-MM" của sheet chuẩn (bị ghi đè).
+- Khách cọc qua Zalo -> người xác nhận trả lời "ok" vào tin bill ->
+    + khách nhận tin xác nhận như cũ;
+    + sheet chuẩn: thêm 1 dòng ở trang "Đặt qua Zalo", các đêm đó tô đỏ chữ Z (rê chuột xem ghi chú);
+    + mọi tài khoản Zalo đọc lại ngay để không bán trùng;
+    + người xác nhận nhận thêm dòng "Đã tô đỏ căn ... trên sheet chuẩn. Nhớ tô cả sheet gốc".
+  Nếu không tô được (căn không rõ, ngày không rõ...) người xác nhận nhận "⚠️ Chưa tô được sheet
+  chuẩn (lý do)" -> tô tay trên sheet gốc.
+- Khi sheet gốc đã tô đủ các đêm đó -> dòng ở "Đặt qua Zalo" tự chuyển "Đã khớp sheet gốc".
+- Khách huỷ (từ bản 1.0.63): người xác nhận bấm "Trả lời" vào tin "Đã gửi xác nhận cọc" trên Zalo rồi nhắn  hủy
+  -> tool tự ghi Hủy + xóa ô Z ngay. Hoặc làm tay: trang "Đặt qua Zalo" đổi cột Trạng thái thành  Hủy  -> lần đồng bộ sau tự gỡ chữ Z.
+- Trang "Nguồn": tòa nào đọc được, lúc nào, lỗi gì.
+- Mã căn trùng nhau giữa 2 tòa (vd tòa nào cũng có 0405): app tự phân biệt bằng tên tòa.
+
+
+PHẦN D. KHI SỬA SCRIPT (em gửi bản script mới)
+----------------------------------------------
+1. Apps Script -> dán đè toàn bộ script mới -> Lưu.
+2. Triển khai -> Quản lý các lần triển khai -> bút chì (Chỉnh sửa) -> Phiên bản: "Phiên bản mới"
+   -> Triển khai. (Làm vậy URL ứng dụng web giữ nguyên, không phải dán lại vào app.)
+   Lưu ý: KHÔNG chọn "Tùy chọn triển khai mới" vì sẽ ra URL khác.
+
+
+GIỚI HẠN / LƯU Ý
+----------------
+- Miễn phí hoàn toàn. Google Sheet tối đa 10 triệu ô: 100 tòa × 500 căn vẫn vừa (mỗi tháng
+  1 trang lịch ~1,6 triệu ô); khi đó nên để tool tự đọc mỗi 1 tiếng trở lên.
+- Tool con chỉ ghi lên sheet chuẩn khi sheet gốc có thay đổi (và 6 tiếng ghi lại 1 lần để
+  trang Nguồn thấy "đọc lần cuối").
+- Máy tắt app thì tool con không đọc sheet gốc; tool Zalo trên máy khác vẫn đọc được sheet chuẩn
+  (chỉ cần dán cùng URL + mật khẩu ghi).
+- Đổi mật khẩu ghi: menu Milkyway -> Tạo mật khẩu mới -> dán lại vào app.

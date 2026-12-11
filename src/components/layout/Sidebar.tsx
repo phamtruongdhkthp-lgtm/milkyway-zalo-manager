@@ -10,7 +10,9 @@ import {
   Settings,
   ChevronRight,
   Flame,
-  ShieldAlert
+  ShieldAlert,
+  Bot,
+  Repeat2
 } from 'lucide-react';
 import { useApp, NavTab } from '../../context/AppContext';
 import { UpdateButton } from '../UpdateButton';
@@ -74,6 +76,22 @@ export const Sidebar: React.FC = () => {
       icon: ContactRound,
       badge: contacts.length,
       badgeColor: UNIFIED_BLUE_BADGE,
+    },
+    {
+      id: 'ai_assistant',
+      label: 'Trợ lý AI',
+      sublabel: 'Kho tài liệu, ảnh, chat thử',
+      icon: Bot,
+      badge: 'Mới',
+      badgeColor: 'bg-[#D4AF37]/15 text-[#F5E08F] border-[#D4AF37]/40',
+    },
+    {
+      id: 'group_relay',
+      label: 'Chuyển tin nhóm',
+      sublabel: 'Lấy bài nhóm A, AI viết lại, gửi nhóm B',
+      icon: Repeat2,
+      badge: 'Mới',
+      badgeColor: 'bg-[#D4AF37]/15 text-[#F5E08F] border-[#D4AF37]/40',
     },
     {
       id: 'logs',

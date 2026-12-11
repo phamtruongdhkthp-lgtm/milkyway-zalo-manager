@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useSyncExternalStore } from 'react';
+import { useSessionHealth, KeepAlivePanel, SessionHealthRow } from './SessionKeepAlive';
 import { 
   Users, 
   Plus, 
@@ -51,6 +52,7 @@ export const AccountManagerView: React.FC = () => {
     addLog,
     openZaloWebWindow,
   } = useApp();
+  const ka = useSessionHealth();
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [addLoginMethod, setAddLoginMethod] = useState<'qr' | 'password'>('qr');
@@ -72,6 +74,10 @@ export const AccountManagerView: React.FC = () => {
   const [maxDailyInvites, setMaxDailyInvites] = useState(40);
   const [maxDailyMessages, setMaxDailyMessages] = useState(150);
   const [note, setNote] = useState('');
+  // Vai trò khi Trợ lý AI trả lời khách thay cho tài khoản này (lưu cùng kho AI của tài khoản)
+  const [persona, setPersona] = useState('');
+  const [personaOrig, setPersonaOrig] = useState('');
+  const accUid = (acc: ZaloAccount | null) => String(acc?.zaloId || String(acc?.id || '').replace(/^zacc-/, ''));
 
   const copyText = (text: string, id: string) => {
     navigator.clipboard.writeText(text);
@@ -447,6 +453,13 @@ export const AccountManagerView: React.FC = () => {
     setMaxDailyInvites(acc.maxDailyInvites);
     setMaxDailyMessages(acc.maxDailyMessages);
     setNote(acc.note || '');
+    setPersona(''); setPersonaOrig('');
+    const u = accUid(acc);
+    if (/^\d{3,25}$/.test(u)) {
+      (window as any).electronAPI?.aiGetAuto?.(u).then((r: any) => {
+        if (r?.ok) { setPersona(r.auto.persona || ''); setPersonaOrig(r.auto.persona || ''); }
+      });
+    }
   };
 
   const handleUpdateAccount = (e: React.FormEvent) => {
@@ -461,6 +474,10 @@ export const AccountManagerView: React.FC = () => {
       maxDailyMessages: Number(maxDailyMessages),
       note: note.trim(),
     });
+    const u = accUid(editingAccount);
+    if (persona.trim() !== personaOrig.trim() && /^\d{3,25}$/.test(u)) {
+      (window as any).electronAPI?.aiSetAuto?.(u, { persona: persona.trim() });
+    }
 
     setEditingAccount(null);
   };
@@ -523,6 +540,8 @@ export const AccountManagerView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      <KeepAlivePanel settings={ka.settings} save={ka.save} health={ka.health} />
 
       {/* Account Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -638,6 +657,8 @@ export const AccountManagerView: React.FC = () => {
                     )}
                   </span>
                 </div>
+
+                <SessionHealthRow h={ka.health[accUid(acc)]} uid={accUid(acc)} checking={ka.checking} onCheck={ka.checkNow} />
 
                 <div className="flex items-center justify-between text-[11px] py-1 border-b border-white/5">
                   <span className="text-slate-400">Hoạt động gần nhất:</span>
@@ -1047,6 +1068,22 @@ export const AccountManagerView: React.FC = () => {
                   className="w-full px-3 py-2 rounded-xl glass-input text-xs"
                 />
               </div>
+
+              {/^\d{3,25}$/.test(accUid(editingAccount)) && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Vai trò khi AI trả lời khách
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={persona}
+                    onChange={e => setPersona(e.target.value)}
+                    placeholder={'Khách hỏi "ai đấy" thì AI trả lời theo vai trò này. VD:\nTên: Phạm Đức Trường. Môi giới bất động sản, chuyên căn hộ và đất nền khu vực ...'}
+                    className="w-full px-3 py-2 rounded-xl glass-input text-xs"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">AI nhắn tin như chính chủ tài khoản này, không tự nhận là trợ lý.</p>
+                </div>
+              )}
 
               <div className="flex items-center justify-end space-x-3 pt-2">
                 <button

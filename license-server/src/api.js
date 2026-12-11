@@ -12,6 +12,7 @@ import {
   newTotpSecret, totpMatch, getTotp, saveTotp, newRecoveryCode, hashRecovery,
   trackIp, SHARE_LIMIT, makeBackup, listBackups,
 } from './security.js';
+import { aiReply, aiDescribe, aiUsage, aiOrganize, aiProfile, aiRewrite, aiSheetRecipe, adminAiOverview, isModelName, THINKING_LEVELS } from './ai.js';
 
 const ADMIN_COOKIE = 'mw_admin';
 const STATE_COOKIE = 'mw_state';
@@ -58,6 +59,14 @@ export async function onRequest(context) {
     if (path === '/api/desktop/login/poll' && method === 'POST') return desktopLoginPoll(request, env);
     if (path === '/api/desktop/license' && method === 'POST') return desktopLicense(request, env);
     if (path === '/api/desktop/logout' && method === 'POST') return desktopLogout(request, env);
+    // Trợ lý AI cho app
+    if (path === '/api/ai/reply' && method === 'POST') return aiReply(request, env);
+    if (path === '/api/ai/profile' && method === 'POST') return aiProfile(request, env);
+    if (path === '/api/ai/rewrite' && method === 'POST') return aiRewrite(request, env);
+    if (path === '/api/ai/describe' && method === 'POST') return aiDescribe(request, env);
+    if (path === '/api/ai/sheet-recipe' && method === 'POST') return aiSheetRecipe(request, env);
+    if (path === '/api/ai/usage' && method === 'POST') return aiUsage(request, env);
+    if (path === '/api/ai/organize' && method === 'POST') return aiOrganize(request, env);
 
     // ---------- Quản trị ----------
     if (path.startsWith('/api/admin/')) {
@@ -455,6 +464,10 @@ async function adminRoutes(request, env, url, path, method, admin) {
         upd.expires_at = b.expires_at === null ? null : Number(b.expires_at);
         notes.push(`Hạn dùng ${upd.expires_at ? new Date(upd.expires_at).toISOString().slice(0, 10) : 'vĩnh viễn'}`);
       }
+      if (b.ai_quota !== undefined) {
+        upd.ai_quota = b.ai_quota === null || b.ai_quota === '' ? null : Math.max(0, Math.min(1000000, Number(b.ai_quota) || 0));
+        notes.push(`Hạn mức AI ${upd.ai_quota == null ? 'theo gói' : upd.ai_quota + ' lượt/tháng'}`);
+      }
       if (b.note !== undefined) upd.note = clip(b.note, 500);
       if (b.phone !== undefined) upd.phone = clip(b.phone, 30);
       const keys = Object.keys(upd);
@@ -481,8 +494,33 @@ async function adminRoutes(request, env, url, path, method, admin) {
       await setSetting(env, 'min_version', v || null);
       await audit(env, admin.email, 'set_min_version', null, v ? `Bắt buộc từ bản ${v}` : 'Bỏ bắt buộc bản tối thiểu');
     }
+    if (b.ai_model !== undefined) {
+      if (!isModelName(b.ai_model)) return json({ error: 'Tên model Gemini không hợp lệ (dạng gemini-...)' }, 400);
+      await setSetting(env, 'ai_model', b.ai_model);
+      await audit(env, admin.email, 'set_ai', null, `Model AI: ${b.ai_model}`);
+    }
+    if (b.ai_thinking !== undefined) {
+      if (!THINKING_LEVELS.includes(b.ai_thinking)) return json({ error: 'Mức suy nghĩ không hợp lệ' }, 400);
+      await setSetting(env, 'ai_thinking', b.ai_thinking);
+      await audit(env, admin.email, 'set_ai', null, `Mức suy nghĩ AI: ${b.ai_thinking}`);
+    }
+    if (b.ai_doc_model !== undefined) {
+      const v = String(b.ai_doc_model || 'auto');
+      if (v !== 'auto' && !isModelName(v)) return json({ error: 'Tên model đọc tài liệu không hợp lệ' }, 400);
+      await setSetting(env, 'ai_doc_model', v === 'auto' ? null : v);
+      await audit(env, admin.email, 'set_ai', null, `Model đọc tài liệu: ${v === 'auto' ? 'tự chọn mạnh nhất' : v}`);
+    }
+    if (b.ai_doc_thinking !== undefined) {
+      if (!THINKING_LEVELS.includes(b.ai_doc_thinking)) return json({ error: 'Mức suy nghĩ không hợp lệ' }, 400);
+      await setSetting(env, 'ai_doc_thinking', b.ai_doc_thinking);
+    }
+    if (b.ai_enabled !== undefined) {
+      await setSetting(env, 'ai_enabled', b.ai_enabled ? null : '0');
+      await audit(env, admin.email, 'set_ai', null, b.ai_enabled ? 'Bật Trợ lý AI' : 'Tắt Trợ lý AI');
+    }
     return json({ ok: true, min_version: await getSetting(env, 'min_version') });
   }
+  if (path === '/api/admin/ai' && method === 'GET') return json(await adminAiOverview(env));
   if (path === '/api/admin/backups' && method === 'GET') return json({ backups: await listBackups(env) });
   if (path === '/api/admin/backups' && method === 'POST') {
     const r = await makeBackup(env, 'thu-cong');

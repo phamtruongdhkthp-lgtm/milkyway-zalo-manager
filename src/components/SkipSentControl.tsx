@@ -78,7 +78,7 @@ export default function SkipSentControl({ value, onChange, disabled, what = 'nh�
         {SKIP_SENT_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
       </select>
       <span className="text-[10px] text-slate-400 w-full">
-        App nhớ mọi người đã gửi (bằng bất kỳ tài khoản nào trong app, kể cả các ngày trước), nên hôm sau chạy lại không bị gửi trùng. Người bị bỏ qua không tính vào giới hạn/ngày.
+        App nhớ mọi người đã gửi (bằng bất kỳ tài khoản nào trong app, kể cả các ngày trước), nên hôm sau chạy lại không bị gửi trùng. Số lần trước bị lỗi (chưa có Zalo, chặn tìm kiếm, chặn tin người lạ) cũng được nhớ tối đa 30 ngày, hôm sau bỏ qua luôn không tìm lại. Người bị bỏ qua không tính vào giới hạn/ngày.
       </span>
     </div>
   );

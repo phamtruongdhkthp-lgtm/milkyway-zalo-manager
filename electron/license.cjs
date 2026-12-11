@@ -282,4 +282,15 @@ function init(root, onChange) {
   }, 60 * 1000);
 }
 
-module.exports = { verifySigned, SERVER, init, getState, refresh, startLogin, cancelLogin, logout, sendBlockedError, onChange: l => listeners.add(l) };
+/** Gọi API Trợ lý AI trên máy chủ bằng phiên đăng nhập của máy này (app không giữ khoá AI) */
+async function aiApi(pathname, body, timeoutMs = 90000) {
+  const s = loadStore();
+  if (!s.token) return { httpStatus: 401, data: { error: 'Chưa đăng nhập bản quyền.' } };
+  try {
+    return await api(pathname, { ...(body || {}), token: s.token, device_id: deviceId() }, timeoutMs);
+  } catch (e) {
+    return { httpStatus: 0, data: { error: e?.name === 'AbortError' ? 'Máy chủ AI phản hồi quá lâu, thử lại sau.' : 'Không kết nối được máy chủ, kiểm tra mạng.' } };
+  }
+}
+
+module.exports = { verifySigned, SERVER, aiApi, init, getState, refresh, startLogin, cancelLogin, logout, sendBlockedError, onChange: l => listeners.add(l) };

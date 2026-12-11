@@ -8,7 +8,8 @@ import {
   ShieldCheck, 
   Monitor,
   Square,
-  Layers
+  Layers,
+  Minus
 } from 'lucide-react';
 import { ZaloAccount } from '../../types';
 import { useApp } from '../../context/AppContext';
@@ -18,19 +19,30 @@ interface ZaloDirectChatModalProps {
   onClose: () => void;
   onDestroy?: () => void; // tắt hẳn khung chat (trả RAM, bật lại bộ nhận tin nền)
   isEmbedded?: boolean;
+  // Do ChatHost điều khiển khi nhiều khung chat mở cùng lúc
+  onMinimize?: () => void;                 // thu thành bong bóng
+  size?: 'standard' | 'compact';
+  onSizeChange?: (s: 'standard' | 'compact') => void;
+  dockRight?: number;                      // khung nhỏ: cách mép phải bao nhiêu px (xếp cạnh nhau)
 }
 
 export const ZaloDirectChatModal: React.FC<ZaloDirectChatModalProps> = ({
   account,
   onClose,
   onDestroy,
-  isEmbedded = false
+  isEmbedded = false,
+  onMinimize,
+  size,
+  onSizeChange,
+  dockRight,
 }) => {
   const { openZaloWebWindow, updateAccount } = useApp();
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [liveAvatar, setLiveAvatar] = useState<string>(account.avatar);
   const [liveName, setLiveName] = useState<string>(account.name);
-  const [viewSize, setViewSize] = useState<'standard' | 'compact'>('standard');
+  const [localSize, setLocalSize] = useState<'standard' | 'compact'>('standard');
+  const viewSize = size ?? localSize;
+  const setViewSize = (v: 'standard' | 'compact') => (onSizeChange ? onSizeChange(v) : setLocalSize(v));
   const webviewRef = useRef<any>(null);
   const lastAppliedRef = useRef<{ avatar?: string; name?: string }>({});
 
@@ -361,8 +373,9 @@ export const ZaloDirectChatModal: React.FC<ZaloDirectChatModalProps> = ({
     return "w-full max-w-5xl h-[84vh] rounded-2xl glass-card-gold border border-[#0068ff]/50 shadow-[0_0_50px_rgba(0,104,255,0.35)] flex flex-col overflow-hidden relative bg-[#070c1d]";
   };
 
+  const compactDock = !isEmbedded && viewSize === 'compact';
   return (
-    <div className={getContainerWrapperClasses()}>
+    <div className={getContainerWrapperClasses()} style={compactDock && typeof dockRight === 'number' ? { right: dockRight, transition: 'right 0.25s ease' } : undefined}>
       {/* Main Container */}
       <div className={getInnerCardClasses()}>
         
@@ -414,7 +427,7 @@ export const ZaloDirectChatModal: React.FC<ZaloDirectChatModalProps> = ({
               title="Mở Zalo Web ra cửa sổ riêng ngoài màn hình Desktop (Không che khuất app quản lý)"
             >
               <ExternalLink className="w-3.5 h-3.5 text-blue-300" />
-              <span className="hidden sm:inline">Mở Cửa Sổ Riêng</span>
+              <span className={compactDock ? 'hidden' : 'hidden sm:inline'}>Mở Cửa Sổ Riêng</span>
             </button>
 
             {/* View Size Switcher 1: Compact (Bottom-Right Widget) */}
@@ -429,7 +442,7 @@ export const ZaloDirectChatModal: React.FC<ZaloDirectChatModalProps> = ({
                 title={viewSize === 'compact' ? "Phóng to về kích thước tiêu chuẩn" : "Thu nhỏ về góc phải (Không che màn hình chính)"}
               >
                 <Minimize2 className="w-3.5 h-3.5" />
-                <span className="hidden lg:inline">{viewSize === 'compact' ? 'Phóng Lớn' : 'Thu Nhỏ'}</span>
+                <span className={compactDock ? 'hidden' : 'hidden lg:inline'}>{viewSize === 'compact' ? 'Phóng Lớn' : 'Thu Nhỏ'}</span>
               </button>
             )}
 
@@ -450,7 +463,18 @@ export const ZaloDirectChatModal: React.FC<ZaloDirectChatModalProps> = ({
                 title="Tắt hẳn khung chat này (giải phóng RAM). Lần mở sau Zalo Web sẽ tải lại và cập nhật tin."
               >
                 <Square className="w-3.5 h-3.5" />
-                <span className="hidden lg:inline">Tắt hẳn</span>
+                <span className={compactDock ? 'hidden' : 'hidden lg:inline'}>Tắt hẳn</span>
+              </button>
+            )}
+
+            {/* Thu thành bong bóng ảnh đại diện ở mép phải */}
+            {!isEmbedded && onMinimize && (
+              <button
+                onClick={onMinimize}
+                className="p-1.5 sm:p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition-all cursor-pointer"
+                title="Thu nhỏ thành bong bóng ở mép phải (Zalo Web vẫn chạy, có số tin mới)"
+              >
+                <Minus className="w-4 h-4" />
               </button>
             )}
 

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { usePersisted } from '../../utils/usePersisted';
 import { 
   ContactRound, 
   Plus, 
@@ -43,9 +44,9 @@ export const CustomerCrmView: React.FC = () => {
   } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedTag, setSelectedTag] = useState<string>('all');
-  const [selectedStatus, setSelectedStatus] = useState<string>('all');
-  const [onlyOptOut, setOnlyOptOut] = useState<boolean>(false);
+  const [selectedTag, setSelectedTag] = usePersisted<string>('crm_tag', 'all');
+  const [selectedStatus, setSelectedStatus] = usePersisted<string>('crm_status', 'all');
+  const [onlyOptOut, setOnlyOptOut] = usePersisted<boolean>('crm_only_optout', false);
   const [isSyncingFriends, setIsSyncingFriends] = useState(false);
 
   // Đồng bộ bạn bè của TẤT CẢ tài khoản đang online; gộp theo UID nên bấm lại nhiều lần cũng không trùng
@@ -96,7 +97,7 @@ export const CustomerCrmView: React.FC = () => {
   const [editingContact, setEditingContact] = useState<Contact | null>(null);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importText, setImportText] = useState('');
-  const [importTag, setImportTag] = useState('Data Mới');
+  const [importTag, setImportTag] = usePersisted<string>('crm_import_tag', 'Data Mới');
 
   // Contact form state
   const [formName, setFormName] = useState('');

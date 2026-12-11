@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, session, Tray, Menu, nativeImage, safeStorage, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, Tray, Menu, nativeImage, safeStorage, dialog, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn, exec } = require('child_process');
@@ -32,6 +32,283 @@ ipcMain.handle('update:check', () => updater.check());
 ipcMain.handle('update:download', () => updater.download());
 ipcMain.handle('update:cancel', () => updater.cancel());
 ipcMain.handle('update:install', () => updater.install());
+
+// Trợ lý AI: kho tài liệu + kho ảnh theo từng tài khoản Zalo, chat thử (Giai đoạn 1 - chưa gửi tin thật)
+const aiKb = require('./ai.cjs');
+aiKb.init(STORAGE_ROOT, { vault, license });
+// Lịch phòng trống (Google Sheet / Excel trên Drive) cho Trợ lý AI trả lời khách hỏi còn phòng
+const booking = require('./booking.cjs');
+booking.init(STORAGE_ROOT, { broadcast: (ch, data) => broadcastEvent(ch, data) });
+aiKb.setAvailabilityProvider((uid, ctx) => booking.textFor(uid, ctx));
+aiKb.setProcessProvider(uid => booking.processFor(uid));
+// Kho ảnh/video theo thư mục (Google Drive + máy tính)
+const media = require('./media.cjs');
+media.init(STORAGE_ROOT, { broadcast: (ch, data) => broadcastEvent(ch, data), unitAliases: uid => booking.unitAliases(uid) });
+aiKb.setMediaProvider(media);
+// Tool đồng bộ SHEET CHUẨN lịch phòng (cửa sổ riêng): đọc sheet gốc từng tòa -> ghi sheet chuẩn; tool Zalo đọc lại + tô đỏ khi cọc
+const sheetSync = require('./sheetsync.cjs');
+sheetSync.init(STORAGE_ROOT, { booking, license, broadcast: (ch, data) => broadcastEvent(ch, data) });
+booking.setMaster(sheetSync);
+const aiWrap = fn => async (event, ...args) => {
+  try { return { ok: true, ...(await fn(event, ...args)) }; }
+  catch (e) { return { ok: false, error: e?.message || String(e) }; }
+};
+ipcMain.handle('booking:get', aiWrap((e, uid) => booking.view(uid)));
+ipcMain.handle('booking:set', aiWrap((e, uid, patch) => booking.setConfig(uid, patch || {})));
+ipcMain.handle('booking:refresh', aiWrap((e, uid) => booking.refresh(uid)));
+// Danh sách bạn bè của tài khoản (chọn người xác nhận tiền cọc)
+ipcMain.handle('booking:friends', aiWrap(async (e, uid) => {
+  const id = String(uid || '').replace(/^zacc-/, '');
+  const api = activeZcaApis.get(id) || await getZaloApiSession('zacc-' + id).catch(() => null) || await getZaloApiSession(id).catch(() => null);
+  if (!api) throw new Error('Tài khoản này chưa kết nối Zalo chạy ngầm, chưa lấy được danh sách bạn bè');
+  const list = await api.getAllFriends();
+  return { friends: (Array.isArray(list) ? list : []).map(f => ({ uid: String(f.userId), name: String(f.displayName || f.zaloName || ''), avatar: String(f.avatar || '') })).filter(f => f.uid).sort((a, b) => a.name.localeCompare(b.name, 'vi')) };
+}));
+ipcMain.handle('sheetsync:get', aiWrap(() => sheetSync.view()));
+ipcMain.handle('sheetsync:set', aiWrap((e, p) => sheetSync.setConfig(p || {})));
+ipcMain.handle('sheetsync:add', aiWrap((e, p) => sheetSync.addSource(p || {})));
+ipcMain.handle('sheetsync:update', aiWrap((e, id, p) => sheetSync.updateSource(id, p || {})));
+ipcMain.handle('sheetsync:remove', aiWrap((e, id) => sheetSync.removeSource(id)));
+ipcMain.handle('sheetsync:preview', aiWrap((e, id, recipe) => sheetSync.preview(id, recipe)));
+ipcMain.handle('sheetsync:learn', aiWrap((e, id, hint) => sheetSync.learn(id, hint)));
+ipcMain.handle('sheetsync:use', aiWrap((e, id, recipe) => sheetSync.useRecipe(id, recipe)));
+ipcMain.handle('sheetsync:sync', aiWrap((e, id) => (id ? sheetSync.syncSource(id, { force: true }) : sheetSync.syncAll(true))));
+ipcMain.handle('sheetsync:open', aiWrap(() => { openSheetSyncWindow(); return {}; }));
+ipcMain.handle('sheetsync:openSheet', aiWrap(async () => {
+  const u = sheetSync.view().viewUrl;
+  if (!/^https:\/\/docs\.google\.com\//.test(u)) throw new Error('Chưa dán link xem sheet chuẩn');
+  await shell.openExternal(u);
+  return {};
+}));
+ipcMain.handle('media:get', aiWrap((e, uid) => media.view(uid)));
+ipcMain.handle('media:set', aiWrap((e, uid, patch) => media.setConfig(uid, patch || {})));
+ipcMain.handle('media:sync', aiWrap((e, uid) => media.sync(uid)));
+ipcMain.handle('media:pickDir', aiWrap(async (e, uid) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  const res = await dialog.showOpenDialog(win, { title: 'Chọn thư mục ảnh / video (mỗi thư mục con = 1 album, đặt tên theo mã căn)', properties: ['openDirectory'] });
+  if (res.canceled || !res.filePaths.length) return { cancelled: true };
+  return media.setConfig(uid, { localDir: res.filePaths[0] });
+}));
+ipcMain.handle('media:openDir', aiWrap(async (e, uid) => {
+  const v = media.view(uid);
+  if (!v.localDir) throw new Error('Chưa chọn thư mục trên máy');
+  const err = await shell.openPath(v.localDir);
+  if (err) throw new Error(err);
+  return {};
+}));
+// Gửi thử 1 album vào "Cloud của tôi" (chính tài khoản đó) để xem ảnh/video hiện ra thế nào — không gửi cho khách
+ipcMain.handle('media:testSend', aiWrap(async (e, uid, albumId) => {
+  const id = String(uid || '').replace(/^zacc-/, '');
+  const api = activeZcaApis.get(id);
+  if (!api) throw new Error('Tài khoản này chưa chạy ngầm (chưa bật nhận tin) nên chưa gửi thử được');
+  const a = media.resolve(id, albumId);
+  if (!a) throw new Error('Album trống hoặc không còn');
+  const me = String(api.getOwnId?.() || id);
+  let photos = 0, videos = 0;
+  const modes = [];
+  const imgs = await media.ensure(id, a.images);
+  const files = imgs.map(f => media.prepImage(id, f));
+  const vids = await media.ensure(id, a.videos);
+  try {
+    for (let k = 0; k < files.length; k += 10) {
+      const src = buildAttachmentSources(files.slice(k, k + 10));
+      if (src.length) { await api.sendMessage({ msg: '', attachments: src }, me, 0); photos += src.length; }
+    }
+    for (const v of vids) { const r = await media.sendVideo(id, api, me, v); videos++; modes.push(r.mode === 'video' ? 'video' : `file (${r.why})`); }
+  } finally { media.release(id, [...imgs, ...files, ...vids]); }
+  return { photos, videos, modes };
+}));
+ipcMain.handle('booking:deposits', aiWrap((e, uid) => ({ deposits: autoReply.getDeposits({ uid: String(uid || '').replace(/^zacc-/, '') }) })));
+ipcMain.handle('ai:getKb', aiWrap((e, uid) => aiKb.getKb(uid)));
+ipcMain.handle('ai:saveKb', aiWrap((e, uid, patch) => aiKb.saveKb(uid, patch)));
+ipcMain.handle('ai:summary', aiWrap(() => ({ accounts: aiKb.summary() })));
+ipcMain.handle('ai:addImages', aiWrap(async (e, uid, opts = {}) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  const res = await dialog.showOpenDialog(win, {
+    title: 'Chọn ảnh thêm vào kho',
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'Ảnh', extensions: ['jpg', 'jpeg', 'png'] }],
+  });
+  if (res.canceled || !res.filePaths.length) return { cancelled: true };
+  return aiKb.addImages(uid, res.filePaths.slice(0, 50), {
+    autoDescribe: opts.autoDescribe !== false,
+    onProgress: p => { try { e.sender.send('ai:progress', { uid: String(uid), ...p }); } catch {} },
+  });
+}));
+ipcMain.handle('ai:redescribe', aiWrap((e, uid, id) => aiKb.redescribe(uid, id)));
+ipcMain.handle('ai:updateImage', aiWrap((e, uid, id, patch) => aiKb.updateImage(uid, id, patch || {})));
+ipcMain.handle('ai:deleteImage', aiWrap((e, uid, id) => aiKb.deleteImage(uid, id)));
+ipcMain.handle('ai:copyKb', aiWrap((e, fromUid, toUid) => aiKb.copyKb(fromUid, toUid)));
+ipcMain.handle('ai:testReply', async (e, uid, history) => {
+  try { return await aiKb.testReply(uid, history); } catch (err) { return { ok: false, error: err?.message || String(err) }; }
+});
+ipcMain.handle('ai:importDocs', async (e, uid, current) => {
+  try {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Chọn tài liệu để AI đọc (PDF, Word, Excel, TXT, ảnh)',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Tài liệu', extensions: ['pdf', 'docx', 'xlsx', 'txt', 'csv', 'md', 'jpg', 'jpeg', 'png', 'doc', 'xls'] },
+        { name: 'Tất cả', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || !res.filePaths.length) return { ok: false, cancelled: true };
+    return await aiKb.importDocs(uid, res.filePaths, current, p => {
+      try { e.sender.send('ai:progress', { uid: String(uid), kind: 'import', ...p }); } catch {}
+    });
+  } catch (err) { return { ok: false, error: err?.message || String(err) }; }
+});
+ipcMain.handle('ai:usage', async () => {
+  try { return await aiKb.usage(); } catch (err) { return { ok: false, error: err?.message || String(err) }; }
+});
+
+// Trợ lý AI - Giai đoạn 2: tự trả lời khách thật (bộ nghe tin zca-js gọi autoReply.onMessage)
+const autoReply = require('./autoreply.cjs');
+let optOutCache = { at: 0, uids: [] };
+function crmOptOutUids() {
+  if (Date.now() - optOutCache.at < 60000) return optOutCache.uids;
+  let uids = [];
+  try {
+    const list = JSON.parse(vault.readText(path.join(STORAGE_ROOT, 'data', 'store', 'contacts.json')))?.value || [];
+    uids = list.filter(c => c && c.isOptOut).map(c => {
+      if (c.zaloUid) return String(c.zaloUid);
+      const a = String(c.id || '').match(/^c-(?:zalo|grp-\d+)-(\d{6,})$/)?.[1];
+      if (a) return a;
+      return String(c.notes || '').match(/UID:\s*(\d{6,})/)?.[1] || '';
+    }).filter(Boolean);
+  } catch {}
+  optOutCache = { at: Date.now(), uids };
+  return uids;
+}
+autoReply.init(STORAGE_ROOT, {
+  vault,
+  booking,
+  media,
+  ai: aiKb,
+  accountName: uid => { try { return String((getStoredAccounts() || []).find(a => String(a.zaloId) === String(uid))?.name || ''); } catch { return ''; } },
+  accountUids: () => { try { return (getStoredAccounts() || []).map(a => String(a.zaloId || '')).filter(Boolean); } catch { return []; } },
+  getApi: uid => activeZcaApis.get(String(uid)) || null,
+  getOptOutUids: crmOptOutUids,
+  isZaloWebOpen: uid => isZaloWebOpen(uid),
+  buildAttachmentSources: files => buildAttachmentSources(files),
+  broadcast: (ch, data) => broadcastEvent(ch, data),
+  notify: (title, body) => {
+    try {
+      if (!Notification.isSupported()) return;
+      const n = new Notification({ title, body: String(body || '').slice(0, 250) });
+      n.on('click', () => { showMainWindow(); broadcastEvent('ai:open-handoffs', {}); });
+      n.show();
+    } catch {}
+  },
+});
+ipcMain.handle('ai:getAuto', aiWrap((e, uid) => ({ auto: aiKb.getAuto(uid), webOpen: isZaloWebOpen(String(uid).replace(/^zacc-/, '')), connected: !!activeZcaApis.get(String(uid).replace(/^zacc-/, ''))?.listener?.ws, paused: autoReply.pausedThreads(String(uid).replace(/^zacc-/, '')) })));
+ipcMain.handle('ai:setAuto', aiWrap(async (e, uid, patch) => {
+  const auto = aiKb.setAuto(uid, patch || {});
+  // bật AI -> đảm bảo tài khoản đã kết nối bộ nghe tin
+  if (auto.enabled) {
+    const acc = (getStoredAccounts() || []).find(a => String(a.zaloId) === String(uid).replace(/^zacc-/, ''));
+    if (acc) getZaloApiSession(acc.id).then(() => setTimeout(() => backfillAiThreads(String(uid).replace(/^zacc-/, '')), 3000)).catch(() => {});
+  }
+  return { auto };
+}));
+// Thẻ phân loại Zalo của tài khoản (Khách hàng, Gia đình...) + gắn thẻ cho khách cũ
+const labelApi = uid => {
+  const a = activeZcaApis.get(String(uid).replace(/^zacc-/, ''));
+  if (!a?.getLabels) throw new Error('Tài khoản chưa kết nối Zalo, mở lại app hoặc đăng nhập lại tài khoản');
+  return a;
+};
+ipcMain.handle('ai:zaloLabels', aiWrap(async (e, uid) => ({ labels: await require('./zlabels.cjs').list(labelApi(uid)) })));
+ipcMain.handle('ai:tagPastCustomers', aiWrap(async (e, uid) => {
+  const r = await autoReply.tagPastCustomers(String(uid).replace(/^zacc-/, ''), labelApi(uid));
+  if (!r.ok) throw new Error(r.error || 'Không gắn được thẻ');
+  return { result: r };
+}));
+ipcMain.handle('ai:autoLogs',aiWrap((e, opts) => ({ logs: autoReply.getLogs(opts || {}) })));
+ipcMain.handle('ai:handoffs', aiWrap((e, opts) => ({ handoffs: autoReply.getHandoffs(opts || {}), open: autoReply.openCount() })));
+ipcMain.handle('ai:resolveHandoff', aiWrap((e, id) => ({ done: autoReply.resolveHandoff(id), open: autoReply.openCount() })));
+ipcMain.handle('ai:profiles', aiWrap((e, uid) => ({ profiles: autoReply.getProfiles(String(uid).replace(/^zacc-/, '')) })));
+ipcMain.handle('ai:saveProfile', aiWrap((e, uid, threadId, text) => ({ done: autoReply.saveProfile(String(uid).replace(/^zacc-/, ''), String(threadId), text) })));
+ipcMain.handle('ai:refreshProfile', aiWrap(async (e, uid, threadId) => {
+  const r = await autoReply.updateProfile(String(uid).replace(/^zacc-/, ''), String(threadId), { force: true });
+  if (!r.ok) throw new Error(r.error || 'Không cập nhật được hồ sơ');
+  return { profile: r.profile || '' };
+}));
+ipcMain.handle('ai:history', aiWrap((e, uid, threadId) => ({ history: autoReply.getHistory(String(uid).replace(/^zacc-/, ''), String(threadId)) })));
+ipcMain.handle('ai:resumeThread', aiWrap((e, uid, threadId) => ({ done: autoReply.resumeThread(String(uid).replace(/^zacc-/, ''), threadId) })));
+ipcMain.handle('ai:saveFaq', aiWrap((e, uid, q, a) => {
+  const cur = aiKb.getKb(uid);
+  const faq = String(cur?.kb?.faq || '').trim();
+  const add = `Hỏi: ${String(q || '').trim().slice(0, 1000)}\nĐáp: ${String(a || '').trim().slice(0, 3000)}`;
+  return aiKb.saveKb(uid, { kb: { faq: faq ? faq + '\n\n' + add : add } });
+}));
+app.on('before-quit', () => { try { autoReply.flush(); } catch {} });
+
+// Chuyển tin nhóm: lấy bài từ nhóm A -> AI viết lại -> gửi sang nhóm B (bộ nghe tin gọi relay.onMessage)
+const relay = require('./relay.cjs');
+relay.init(STORAGE_ROOT, {
+  vault,
+  getApi: uid => activeZcaApis.get(String(uid)) || null,
+  isZaloWebOpen: uid => isZaloWebOpen(uid),
+  buildAttachmentSources: files => buildAttachmentSources(files),
+  rewrite: (text, media, check) => aiKb.rewritePost(text, media, check),
+  broadcast: (ch, data) => broadcastEvent(ch, data),
+});
+const relayUid = u => String(u || '').replace(/^zacc-/, '');
+ipcMain.handle('relay:get', aiWrap((e, uid) => ({ ...relay.view(uid), webOpen: isZaloWebOpen(relayUid(uid)), connected: !!activeZcaApis.get(relayUid(uid))?.listener?.ws })));
+ipcMain.handle('relay:save', aiWrap((e, uid, patch) => {
+  const settings = relay.saveSettings(uid, patch || {});
+  if (settings.enabled) {
+    const acc = (getStoredAccounts() || []).find(a => String(a.zaloId) === relayUid(uid));
+    if (acc) getZaloApiSession(acc.id).catch(() => {});
+  }
+  return { settings };
+}));
+ipcMain.handle('relay:logs', aiWrap((e, uid) => ({ logs: relay.getLogs(uid) })));
+ipcMain.handle('relay:postAction', aiWrap((e, uid, postId, action) => ({ done: relay.postAction(uid, String(postId), String(action)) })));
+ipcMain.handle('relay:testRewrite', aiWrap(async (e, uid, text) => {
+  const r = await relay.testRewrite(relayUid(uid), text);
+  if (!r.ok) throw new Error(r.error || 'AI lỗi');
+  return r;
+}));
+ipcMain.handle('relay:addPost', aiWrap(async (e, uid, data) => ({ post: await relay.addManualPost(relayUid(uid), data || {}) })));
+// Chọn ảnh/video cho "Thêm bài": mở sẵn bộ lọc Ảnh & video, có đủ đuôi video phổ biến (mov, m4v, 3gp...)
+const RELAY_MEDIA_EXT = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'mov', 'm4v', '3gp', 'avi', 'mkv', 'webm', 'wmv', 'flv', 'mpg', 'mpeg', 'ts'];
+function relayFileInfo(p) {
+  try { const st = fs.statSync(p); if (!st.isFile()) return null; return { path: p, name: path.basename(p), size: st.size }; } catch { return null; }
+}
+ipcMain.handle('relay:pickMedia', aiWrap(async (event) => {
+  const { dialog } = require('electron');
+  const win = BrowserWindow.fromWebContents(event.sender) || undefined;
+  const res = await dialog.showOpenDialog(win, {
+    title: 'Chọn ảnh / video / file cho bài đăng',
+    defaultPath: app.getPath('videos'),
+    properties: ['openFile', 'multiSelections', 'dontAddToRecent'],
+    filters: [
+      { name: 'Ảnh và video', extensions: [...RELAY_MEDIA_EXT, ...RELAY_MEDIA_EXT.map(x => x.toUpperCase())] },
+      { name: 'Tất cả file', extensions: ['*'] },
+    ],
+  });
+  if (res.canceled) return { files: [], unreadable: 0 };
+  const files = (res.filePaths || []).map(relayFileInfo).filter(Boolean);
+  return { files, unreadable: (res.filePaths || []).length - files.length, empty: !res.filePaths?.length };
+}));
+ipcMain.handle('relay:fileInfo', aiWrap((e, paths) => {
+  const files = (Array.isArray(paths) ? paths : []).map(String).filter(Boolean).map(relayFileInfo).filter(Boolean);
+  return { files, unreadable: (Array.isArray(paths) ? paths.length : 0) - files.length };
+}));
+ipcMain.handle('relay:setActive', aiWrap((e, uid, ids, active) => ({ count: relay.setActive(relayUid(uid), ids, !!active) })));
+ipcMain.handle('relay:setTargets', aiWrap((e, uid, postId, targets) => ({ targets: relay.setTargets(relayUid(uid), String(postId || ''), targets) })));
+ipcMain.handle('relay:pullRecent', aiWrap(async (e, uid, hours) => {
+  const u = relayUid(uid);
+  if (isZaloWebOpen(u)) throw new Error('Khung chat Zalo Web của tài khoản này đang mở (Zalo chỉ cho 1 nơi nghe tin). Đóng khung chat rồi thử lại.');
+  const api = activeZcaApis.get(u);
+  if (!api?.listener?.ws) throw new Error('Bộ nghe tin của tài khoản này chưa kết nối, thử lại sau ít phút.');
+  const h = relay.startPull(u, hours);
+  const r = await backfillGroupHistory(u, { force: true });
+  return { hours: h, read: Number(r?.msgs) || 0 };
+}));
+app.on('before-quit', () => { try { relay.flush(); } catch {} });
 
 // ---------------------------------------------------------------------
 // NHẬT KÝ CHẨN ĐOÁN (chỉ lưu trên máy: %APPDATA%\milkyway-zalo-manager\logs)
@@ -240,6 +517,55 @@ function findBrowserPath() {
   return null;
 }
 
+// ---------------------------------------------------------------------
+// Bấm link trong khung chat Zalo -> mở bằng Chrome (tab mới ở cửa sổ Chrome dùng gần nhất).
+// Không có Chrome thì mở bằng trình duyệt mặc định của máy.
+// ---------------------------------------------------------------------
+const isWebLink = (u) => /^https?:\/\//i.test(String(u || ''));
+function openLinkInChrome(url) {
+  if (!isWebLink(url)) return;
+  const chrome = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+  ].find(p => { try { return fs.existsSync(p); } catch { return false; } });
+  if (chrome) {
+    try {
+      const child = spawn(chrome, [url], { detached: true, stdio: 'ignore', windowsHide: false });
+      child.on('error', () => shell.openExternal(url).catch(() => {}));
+      child.unref();
+      return;
+    } catch {}
+  }
+  shell.openExternal(url).catch(() => {});
+}
+// Zalo Web mở link bằng cửa sổ bật lên. Cho tạo 1 cửa sổ ẨN (để Zalo không báo lỗi "mở popup"),
+// bắt địa chỉ thật -> mở bằng Chrome -> đóng cửa sổ ẩn ngay.
+function attachExternalLinks(wc) {
+  try {
+    wc.setWindowOpenHandler(({ url }) => {
+      if (isWebLink(url)) { openLinkInChrome(url); }
+      return { action: 'allow', overrideBrowserWindowOptions: { show: false, width: 400, height: 300, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true } } };
+    });
+    wc.on('did-create-window', (child, { url }) => {
+      let done = isWebLink(url);
+      const finish = () => setTimeout(() => { try { if (!child.isDestroyed()) child.destroy(); } catch {} }, 1500);
+      if (done) { finish(); return; }
+      const grab = (e, u) => {
+        if (done || !isWebLink(u)) return;
+        done = true;
+        try { e.preventDefault(); } catch {}
+        openLinkInChrome(u);
+        finish();
+      };
+      child.webContents.on('will-navigate', grab);
+      child.webContents.on('will-redirect', grab);
+      child.webContents.on('did-start-navigation', (e, u, inPlace, isMain) => { if (isMain) grab({ preventDefault() {} }, u); });
+      setTimeout(() => { try { if (!child.isDestroyed()) child.destroy(); } catch {} }, 20000);
+    });
+  } catch (e) { console.warn('[Link] gắn mở link ngoài lỗi', e?.message || e); }
+}
+
 function getProfileDirectory(phoneOrId, customDir) {
   if (customDir && customDir.trim()) {
     const resolved = path.resolve(customDir.trim());
@@ -334,6 +660,26 @@ function hardenMainWindow(win) {
   }
 }
 
+// Cửa sổ riêng: Đồng bộ sheet chuẩn (cùng giao diện React, vào thẳng trang #sheet-sync)
+let sheetSyncWin = null;
+function openSheetSyncWindow() {
+  if (sheetSyncWin && !sheetSyncWin.isDestroyed()) { if (sheetSyncWin.isMinimized()) sheetSyncWin.restore(); sheetSyncWin.show(); sheetSyncWin.focus(); return; }
+  const iconPath = path.join(__dirname, 'assets/icon.png');
+  sheetSyncWin = new BrowserWindow({
+    width: 1180, height: 840, minWidth: 900, minHeight: 600,
+    backgroundColor: '#060814', title: 'Đồng bộ sheet chuẩn lịch phòng — Milkyway',
+    icon: fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : undefined,
+    autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, devTools: !app.isPackaged },
+  });
+  hardenMainWindow(sheetSyncWin);
+  const isDev = process.env.NODE_ENV === 'development' || process.argv.includes('--dev');
+  const distPath = path.join(__dirname, '../dist/index.html');
+  if (!isDev && fs.existsSync(distPath)) sheetSyncWin.loadFile(distPath, { hash: 'sheet-sync' });
+  else sheetSyncWin.loadURL('http://localhost:3000/#sheet-sync');
+  sheetSyncWin.on('closed', () => { sheetSyncWin = null; });
+}
+
 function createWindow() {
   const appIconPath = path.join(__dirname, 'assets/icon.png');
   const appIcon = fs.existsSync(appIconPath) ? nativeImage.createFromPath(appIconPath) : undefined;
@@ -386,6 +732,7 @@ function createWindow() {
 
   // Attach webview handler to inject clean Chrome User Agent & bypass Zalo PC landing page
   mainWindow.webContents.on('did-attach-webview', (event, webContents) => {
+    attachExternalLinks(webContents);
     // Dùng đúng User-Agent của phiên đã đăng nhập (không ép về Chrome mặc định)
     const webUid = uidFromSession(webContents.session);
     webContents.setUserAgent(getIdentityForUid(webUid)?.userAgent || CHROME_DESKTOP_UA);
@@ -776,6 +1123,7 @@ ipcMain.handle('zalo:openWebWindow', async (event, options) => {
     }
   });
 
+  attachExternalLinks(win.webContents); // bấm link trong chat -> mở bằng Chrome
   win.loadURL('https://chat.zalo.me', { userAgent: preparedUa });
   win.webContents.on('did-finish-load', () => {
     win.webContents.executeJavaScript(`
@@ -1421,10 +1769,39 @@ function saveStoredAccount(account) {
   }
 }
 
-function deleteStoredAccount(accountId) {
+// Xoá tài khoản: phải xoá cả file phiên đăng nhập, nếu không lần mở app sau
+// getStoredAccounts() tự dò thấy file phiên và thêm lại tài khoản
+async function deleteStoredAccount(accountId) {
   try {
     let accounts = getStoredAccounts();
-    accounts = accounts.filter(a => a.id !== accountId && a.zaloId !== accountId);
+    const target = accounts.find(a => a.id === accountId || a.zaloId === accountId);
+    const uid = String(target?.zaloId || String(accountId || '').replace(/^zacc-/, '') || '');
+
+    if (uid) {
+      // 1. Ngắt kết nối nhận tin của tài khoản này
+      try { dropZcaApi(uid); } catch {}
+      // 2. Xoá file phiên đăng nhập (đúng tên + mọi file khác cùng UID)
+      const sessionsDir = path.join(STORAGE_ROOT, 'secrets/zalo_sessions');
+      const files = [];
+      try { for (const f of fs.readdirSync(sessionsDir)) if (f.endsWith('.json')) files.push(path.join(sessionsDir, f)); } catch {}
+      files.push(path.join(STORAGE_ROOT, 'secrets/zalo-personal-session.json'));
+      for (const f of files) {
+        try {
+          if (!fs.existsSync(f)) continue;
+          const isNamed = path.basename(f) === `session_${uid}.json`;
+          const sess = isNamed ? null : readSessionJson(f);
+          if (isNamed || String(sess?.userId || '') === uid) {
+            fs.rmSync(f, { force: true });
+            console.log(`[Accounts] Đã xoá phiên đăng nhập ${path.basename(f)}`);
+          }
+        } catch {}
+      }
+      // 3. Đăng xuất khung chat Zalo Web của tài khoản (xoá cookie/bộ nhớ của phân vùng riêng)
+      try { await session.fromPartition(`persist:zalo_uid_${uid}`).clearStorageData(); } catch {}
+    }
+
+    // 4. Bỏ khỏi danh sách (đọc lại sau khi đã xoá file phiên để không bị dò thấy lại)
+    accounts = getStoredAccounts().filter(a => a.id !== accountId && a.zaloId !== accountId && (!uid || a.zaloId !== uid));
     fs.mkdirSync(path.dirname(ACCOUNTS_FILE), { recursive: true });
     vault.writeText(ACCOUNTS_FILE, JSON.stringify(accounts, null, 2));
     return { success: true };
@@ -1524,6 +1901,9 @@ const activeZcaApis = new Map();
 // ---------------------------------------------------------------------
 const liveWebUids = new Map(); // uid -> số khung chat/cửa sổ Zalo Web đang mở
 
+const webActiveAt = new Map(); // uid -> lần cuối thao tác trong khung chat Zalo Web
+const webClosedAt = new Map(); // uid -> lúc vừa đóng khung chat (bộ nghe vừa bật lại)
+ipcMain.handle('zaloweb:activity', () => Object.fromEntries(webActiveAt));
 function isZaloWebOpen(uid) {
   return (liveWebUids.get(String(uid)) || 0) > 0;
 }
@@ -1547,6 +1927,43 @@ function resumeZcaListener(uid) {
   }
 }
 
+// Tự bật lại bộ nghe khi bị đóng hẳn: chờ 30s, 1, 2, 5 rồi tối đa 10 phút giữa các lần thử
+const listenerRestart = new Map(); // uid -> { tries, timer }
+const RESTART_DELAYS = [30000, 60000, 120000, 300000, 600000];
+function scheduleListenerRestart(uid, api) {
+  uid = String(uid);
+  const st = listenerRestart.get(uid) || { tries: 0, timer: null };
+  if (st.timer) return;
+  const delay = RESTART_DELAYS[Math.min(st.tries, RESTART_DELAYS.length - 1)];
+  st.tries++;
+  st.timer = setTimeout(() => {
+    st.timer = null;
+    if (activeZcaApis.get(uid) !== api) return;          // phiên đã đổi / tài khoản đã gỡ
+    if (isZaloWebOpen(uid)) return;                     // đang mở khung chat: đóng khung chat sẽ tự bật lại
+    if (api.listener.ws) return;                        // đã chạy lại rồi
+    try {
+      api.listener.start({ retryOnClose: true });
+      console.log(`[ZCA-JS] ▶ Tự bật lại bộ nghe UID ${uid} (lần ${st.tries})`);
+    } catch (e) {
+      console.warn(`[ZCA-JS] Tự bật lại bộ nghe UID ${uid} lỗi:`, e?.message || e);
+      scheduleListenerRestart(uid, api);
+    }
+  }, delay);
+  listenerRestart.set(uid, st);
+}
+// Kiểm tra định kỳ: bộ nghe nào đang tắt mà không phải do mở khung chat -> bật lại
+setInterval(() => {
+  const seen = new Set();
+  for (const [uid, api] of activeZcaApis) {
+    if (seen.has(api) || !/^\d+$/.test(uid)) continue;
+    seen.add(api);
+    try {
+      if (!api?.listener || api.listener.ws || isZaloWebOpen(uid)) continue;
+      scheduleListenerRestart(uid, api);
+    } catch {}
+  }
+}, 2 * 60 * 1000);
+
 function dropZcaApi(uid) {
   const key = String(uid);
   const api = activeZcaApis.get(key);
@@ -1556,6 +1973,179 @@ function dropZcaApi(uid) {
     if (v === api) activeZcaApis.delete(k);
   }
 }
+
+// =====================================================================
+// GIỮ PHIÊN ZALO (keepalive.cjs): ghé thăm hằng ngày, phát hiện bị đá phiên, lưu cookie phiên chạy ngầm
+// =====================================================================
+const keepAlive = require('./keepalive.cjs');
+const kaSleep = ms => new Promise(r => setTimeout(r, ms));
+
+function sessionSekOf(uid) {
+  try { return getSekFromCookies(findSessionForAccount(uid)?.sessionData?.cookie); } catch { return ''; }
+}
+function accountNameOfUid(uid) {
+  try {
+    const a = getStoredAccounts().find(x => String(x.zaloId || '').replace(/^zacc-/, '') === String(uid) || String(x.id).replace(/^zacc-/, '') === String(uid));
+    return a?.name || `UID ${uid}`;
+  } catch { return `UID ${uid}`; }
+}
+
+// Cookie mà Zalo cấp cho phiên chạy ngầm (zca-js) trước đây không được lưu -> file phiên cũ dần.
+// Giờ gộp cookie mới vào file phiên (chỉ khi có zpw_sek; khung chat đang mở thì để khung chat tự lưu).
+function saveZcaCookies(uid, api) {
+  uid = String(uid);
+  try {
+    if (!api || isZaloWebOpen(uid)) return false;
+    const info = findSessionForAccount(uid);
+    if (!info?.filePath || !info.sessionData) return false;
+    const jar = api.getCookie?.();
+    const fresh = ((jar?.toJSON?.() || {}).cookies || [])
+      .filter(c => c && c.key && c.value && /(^|\.)zalo\.me$/.test(String(c.domain || '').replace(/^\./, '')));
+    if (!fresh.some(c => c.key === 'zpw_sek' && String(c.value).length > 5)) return false;
+    const norm = d => String(d || '').replace(/^\./, '');
+    const cur = Array.isArray(info.sessionData.cookie) ? info.sessionData.cookie.map(x => ({ ...x })) : [];
+    let changed = 0;
+    for (const c of fresh) {
+      const exp = c.expires && c.expires !== 'Infinity' && !isNaN(new Date(c.expires).getTime())
+        ? Math.floor(new Date(c.expires).getTime() / 1000) : Math.floor(Date.now() / 1000) + 365 * 86400;
+      let i = cur.findIndex(x => (x.name || x.key) === c.key && norm(x.domain) === norm(c.domain));
+      if (i < 0) { const same = cur.filter(x => (x.name || x.key) === c.key); if (same.length === 1) i = cur.indexOf(same[0]); }
+      if (i >= 0) {
+        if (cur[i].value !== c.value) { cur[i] = { ...cur[i], value: c.value, expirationDate: Math.max(Number(cur[i].expirationDate) || 0, exp) }; changed++; }
+      } else {
+        cur.push({ name: c.key, value: c.value, domain: c.domain, path: c.path || '/', secure: c.secure !== false, httpOnly: !!c.httpOnly, expirationDate: exp });
+        changed++;
+      }
+    }
+    if (!changed) return false;
+    writeSessionJson(info.filePath, { ...info.sessionData, cookie: cur, savedAt: new Date().toISOString() });
+    console.log(`[Giữ phiên] 💾 Lưu ${changed} cookie mới của phiên chạy ngầm UID ${uid}`);
+    return true;
+  } catch (e) {
+    console.warn(`[Giữ phiên] Không lưu được cookie phiên chạy ngầm UID ${uid}:`, e?.message || e);
+    return false;
+  }
+}
+setInterval(() => {
+  const seen = new Set();
+  for (const [uid, api] of activeZcaApis) {
+    if (seen.has(api) || !/^\d+$/.test(uid)) continue;
+    seen.add(api);
+    saveZcaCookies(uid, api);
+  }
+}, 3 * 60 * 60 * 1000);
+
+// Đăng nhập thử bằng file phiên (không mở bộ nghe): Zalo còn nhận phiên không
+async function verifyZcaLogin(uid) {
+  const info = findSessionForAccount(uid);
+  const sd = info?.sessionData;
+  if (!sd?.cookie?.length) return { dead: true, reason: 'Không còn file phiên đăng nhập' };
+  try {
+    const z = new Zalo({ selfListen: false, logging: false });
+    const api = await z.login({ cookie: sd.cookie, imei: sd.imei, userAgent: sd.userAgent });
+    return api ? { ok: true } : { dead: true, reason: 'Zalo từ chối phiên đăng nhập' };
+  } catch (e) {
+    return keepAlive.isAuthError(e)
+      ? { dead: true, reason: 'Zalo từ chối phiên đăng nhập (đã hết hạn hoặc bị đăng xuất)' }
+      : { ok: false, error: e?.message || String(e) };
+  }
+}
+
+// Bộ nghe bị Zalo đóng vì có kết nối khác (3000) hoặc bị đá (3003) -> kiểm tra phiên còn sống không
+const kickChecks = new Set();
+function checkSessionAfterKick(uid, code) {
+  uid = String(uid);
+  if (kickChecks.has(uid)) return;
+  kickChecks.add(uid);
+  setTimeout(async () => {
+    try {
+      if (isZaloWebOpen(uid)) return;
+      const r = await verifyZcaLogin(uid);
+      if (r.dead) {
+        keepAlive.markDead(uid, Number(code) === 3000 ? 'Tài khoản vừa đăng nhập Zalo Web ở nơi khác nên phiên trong app bị huỷ' : 'Zalo đã ngắt phiên đăng nhập (đăng xuất từ xa / hết hạn)');
+        dropZcaApi(uid);
+      }
+    } catch {} finally { kickChecks.delete(uid); }
+  }, 15000);
+}
+
+// Ghé thăm: mở ngầm Zalo Web của tài khoản ~1 phút rồi đóng, lưu cookie mới
+async function keepAliveVisit(account) {
+  const uid = String(account.uid);
+  if (isZaloWebOpen(uid)) {
+    // Khung chat đang mở = Zalo Web đang chạy thật, chỉ cần lưu cookie
+    await backupPartitionCookiesToDisk(session.fromPartition(`persist:zalo_uid_${uid}`), uid).catch(() => {});
+    return { ok: true };
+  }
+  const prep = await prepareZaloPartition(account.id, uid);
+  if (!prep?.hasSession) return { dead: true, reason: 'Không còn file phiên đăng nhập' };
+  const ses = session.fromPartition(prep.partition);
+  const win = new BrowserWindow({
+    show: false, width: 1260, height: 840,
+    webPreferences: { partition: prep.partition, nodeIntegration: false, contextIsolation: true, webSecurity: true, backgroundThrottling: false },
+  });
+  let state = '';
+  try {
+    win.webContents.setAudioMuted(true);
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    await win.loadURL('https://chat.zalo.me', { userAgent: prep.userAgent }).catch(() => {});
+    for (let i = 0; i < 12 && !win.isDestroyed(); i++) { // ở lại ~60 giây như người thật mở xem tin
+      await kaSleep(5000);
+      if (win.isDestroyed()) break;
+      let host = '';
+      try { host = new URL(win.webContents.getURL()).hostname; } catch {}
+      if (/^id\.zalo\.me$/.test(host)) { state = 'login'; break; } // bị đẩy sang trang đăng nhập / quét QR
+      try {
+        const hasApp = await win.webContents.executeJavaScript(`!!document.querySelector('#app-page, #contact-search-input')`, true);
+        if (hasApp) state = 'app';
+      } catch {}
+    }
+    if (!win.isDestroyed()) await backupPartitionCookiesToDisk(ses, uid).catch(() => {});
+  } finally {
+    try { if (!win.isDestroyed()) win.destroy(); } catch {}
+  }
+  if (state === 'login') return { dead: true, reason: 'Zalo Web yêu cầu quét mã QR (phiên đã hết hạn)' };
+  // Xác nhận lại bằng đăng nhập thử của phiên chạy ngầm
+  await kaSleep(2000);
+  const r = await verifyZcaLogin(uid);
+  const api = activeZcaApis.get(uid);
+  if (api) saveZcaCookies(uid, api);
+  if (r.ok && state !== 'app') return { ok: true, note: 'Zalo Web chưa hiện xong nhưng phiên vẫn hợp lệ' };
+  return r;
+}
+
+keepAlive.init(STORAGE_ROOT, {
+  broadcast: (ch, data) => broadcastEvent(ch, data),
+  currentSek: uid => sessionSekOf(uid),
+  listAccounts: () => {
+    let list = [];
+    try { list = getStoredAccounts(); } catch {}
+    const out = [], seen = new Set();
+    for (const a of list) {
+      if (a.isActive === false) continue; // tài khoản anh đã tắt thì không ghé
+      const uid = String(a.zaloId || a.id || '').replace(/^zacc-/, '');
+      if (!/^\d{3,25}$/.test(uid) || seen.has(uid) || !findSessionForAccount(a.id)) continue;
+      seen.add(uid);
+      out.push({ id: a.id, uid, name: a.name || '' });
+    }
+    return out;
+  },
+  runVisit: account => keepAliveVisit(account),
+  notify: (uid, reason) => {
+    try {
+      if (!Notification.isSupported()) return;
+      const n = new Notification({ title: 'Tài khoản Zalo cần đăng nhập lại', body: `${accountNameOfUid(uid)}: ${reason}. Vào Quản lý tài khoản để quét mã QR lại.`.slice(0, 250) });
+      n.on('click', () => showMainWindow());
+      n.show();
+    } catch {}
+  },
+});
+ipcMain.handle('keepalive:get', async () => ({ success: true, settings: keepAlive.getSettings(), health: keepAlive.all() }));
+ipcMain.handle('keepalive:save', async (e, patch) => ({ success: true, settings: keepAlive.saveSettings(patch) }));
+ipcMain.handle('keepalive:runNow', async (e, uid) => {
+  try { return { success: true, ...(await keepAlive.runNow(String(uid || '').replace(/^zacc-/, ''))) }; }
+  catch (err) { return { success: false, error: err?.message || String(err) }; }
+});
 
 // ---------------------------------------------------------------------
 // ĐẾM "TIN MỚI" GIỐNG ZALO
@@ -1776,6 +2366,12 @@ app.on('web-contents-created', (event, contents) => {
 
   liveWebUids.set(uid, (liveWebUids.get(uid) || 0) + 1);
   pauseZcaListener(uid);
+  // Ghi lần cuối anh/chị thao tác trong khung chat (gõ phím, rê/bấm chuột) -> khung không dùng 3 phút thì app tự đóng
+  webActiveAt.set(uid, Date.now());
+  const touch = () => webActiveAt.set(uid, Date.now());
+  contents.on('before-input-event', touch);
+  contents.on('cursor-changed', touch);
+  contents.on('focus', touch);
 
   // Nhật ký chẩn đoán cho khung chat Zalo Web của tài khoản này
   const tag = `[UID ${uid} #${contents.id} ${(() => { try { return contents.getType(); } catch { return '?'; } })()}]`;
@@ -1851,6 +2447,7 @@ app.on('web-contents-created', (event, contents) => {
     const left = (liveWebUids.get(uid) || 1) - 1;
     if (left <= 0) {
       liveWebUids.delete(uid);
+      webClosedAt.set(uid, Date.now()); // bộ nghe kết nối lại -> rà tin bị lỡ + trả lời bù ngay
       setTimeout(() => resumeZcaListener(uid), 1500);
     } else {
       liveWebUids.set(uid, left);
@@ -2031,11 +2628,24 @@ async function getZaloApiSession(accountId) {
   if (activeZcaApis.has(sessionKey)) {
     return activeZcaApis.get(sessionKey);
   }
+  // Nhiều chỗ cùng gọi lúc mở app -> trước đây mở 2 phiên + 2 bộ nghe cho cùng 1 tài khoản, Zalo đóng 1 cái
+  // (thường đúng cái app đang dùng) -> bộ nghe "chết" ngay từ đầu. Giờ các lời gọi đồng thời dùng chung 1 lần đăng nhập.
+  if (pendingZcaLogins.has(sessionKey)) return pendingZcaLogins.get(sessionKey);
+  // Phiên đã bị Zalo huỷ và anh chưa quét QR lại: không đăng nhập thử liên tục (tối đa 10 phút/lần)
+  if (keepAlive.shouldSkipLogin(sessionKey)) return null;
+  const p = openZaloApiSession(accountId, sessionInfo, sessionKey);
+  pendingZcaLogins.set(sessionKey, p);
+  try { return await p; } finally { pendingZcaLogins.delete(sessionKey); }
+}
+const pendingZcaLogins = new Map();
 
+async function openZaloApiSession(accountId, sessionInfo, sessionKey) {
   const { sessionData } = sessionInfo;
 
   try {
-    const zalo = new Zalo({ selfListen: false, logging: false });
+    // selfListen: nhận cả tin do chính tài khoản gửi (kể cả từ điện thoại) để Trợ lý AI biết chủ shop đang tự chat với khách.
+    // Các xử lý cũ bên dưới vẫn chỉ nhận tin của người khác (tin của mình bị bỏ qua ngay sau autoReply).
+    const zalo = new Zalo({ selfListen: true, logging: false });
     const api = await zalo.login({
       cookie: sessionData.cookie,
       imei: sessionData.imei,
@@ -2045,6 +2655,8 @@ async function getZaloApiSession(accountId) {
     if (api) {
       activeZcaApis.set(sessionKey, api);
       if (accountId && accountId !== sessionKey) activeZcaApis.set(accountId, api);
+      keepAlive.markOk(sessionKey, 'Phiên chạy ngầm đăng nhập được');
+      setTimeout(() => { if (activeZcaApis.get(sessionKey) === api) saveZcaCookies(sessionKey, api); }, 20000);
 
       const myUid = String(api.getContext()?.uid || sessionInfo.zaloId || '');
       console.log(`[ZCA-JS] Đã kết nối phiên chat riêng biệt cho Zalo UID: ${myUid} (Account: ${accountId})`);
@@ -2053,6 +2665,9 @@ async function getZaloApiSession(accountId) {
         api.listener.onMessage((m) => {
           // Danh thiếp quy đổi UID do app tự gửi giữa 2 tài khoản của anh: không tính là tin mới
           if (consumeTranslationCard(sessionKey, m)) return;
+          autoReply.onMessage(myUid || sessionKey, api, m, myUid || sessionKey);
+          relay.onMessage(myUid || sessionKey, m, myUid || sessionKey);
+          if (m?.isSelf) return;
           const content = m?.data?.content ?? m?.content ?? m?.data?.msg ?? '';
           const senderId = String(m?.senderId || m?.data?.uidFrom || '');
           const threadId = String(m?.threadId || m?.data?.idTo || senderId || '');
@@ -2105,8 +2720,31 @@ async function getZaloApiSession(accountId) {
           } catch {}
         });
         // Mỗi lần bộ nhận tin kết nối: bù tin + cảm xúc nhóm của 3 ngày gần nhất (tối đa 1 lần / 30 phút)
+        // Bộ nghe bị Zalo ngắt hẳn (mạng chập chờn, bị đá phiên, hết lượt tự nối lại...) mà trước đây không ai bật lại
+        // -> AI và đếm tin mới "điếc" im lặng. Giờ ghi log và tự bật lại.
+        api.listener.on('disconnected', (code, reason) => {
+          console.warn(`[ZCA-JS] ⚠ Bộ nghe UID ${sessionKey} mất kết nối (mã ${code}${reason ? ', ' + reason : ''})`);
+        });
+        api.listener.on('closed', (code, reason) => {
+          if (Number(code) === 1000) return; // tự dừng (đang mở khung chat Zalo Web / đổi phiên)
+          if (Number(code) === 3000 || Number(code) === 3003) checkSessionAfterKick(sessionKey, code);
+          console.warn(`[ZCA-JS] ⛔ Bộ nghe UID ${sessionKey} bị đóng hẳn (mã ${code}${reason ? ', ' + reason : ''}) -> sẽ tự bật lại`);
+          scheduleListenerRestart(sessionKey, api);
+        });
         api.listener.on('connected', () => {
-          setTimeout(() => backfillGroupHistory(sessionKey).catch(() => {}), 20000);
+          listenerRestart.delete(String(sessionKey));
+          console.log(`[ZCA-JS] 🔌 Bộ nghe UID ${sessionKey} đã kết nối`);
+          // Vừa đóng khung chat Zalo Web: rà ngay tin chat 1-1 bị lỡ lúc khung mở rồi trả lời bù (không chờ bù tin nhóm)
+          const closedAt = webClosedAt.get(String(sessionKey)) || 0;
+          if (Date.now() - closedAt < 2 * 60000) {
+            webClosedAt.delete(String(sessionKey));
+            aiBackfillAt.delete(String(sessionKey));
+            console.log(`[AutoReply] UID ${sessionKey}: vừa đóng khung chat -> rà tin bị lỡ và trả lời bù`);
+            setTimeout(() => backfillAiThreads(sessionKey).catch(() => {}).then(() => backfillGroupHistory(sessionKey, { force: relay.wantsBackfill(sessionKey) })).catch(() => {}), 3000);
+            return;
+          }
+          // Bù tin nhóm, xong mới bù tin chat 1-1 cho Trợ lý AI (2 việc dùng chung sự kiện 'old_messages' nên chạy lần lượt)
+          setTimeout(() => backfillGroupHistory(sessionKey, { force: relay.wantsBackfill(sessionKey) }).catch(() => {}).then(() => backfillAiThreads(sessionKey)).catch(() => {}), 20000);
         });
         if (isZaloWebOpen(sessionKey)) {
           console.log(`[ZCA-JS] Khung chat Zalo Web của UID ${sessionKey} đang mở -> chưa bật listener để không đá phiên`);
@@ -2121,6 +2759,7 @@ async function getZaloApiSession(accountId) {
     }
   } catch (err) {
     console.warn(`[ZCA-JS] Lỗi khởi tạo phiên chat cho account ${accountId}:`, err?.message || err);
+    keepAlive.onLoginError(sessionKey, err);
   }
 
   return null;
@@ -2267,6 +2906,11 @@ function personalizeForZaloUser(message, user) {
 // ===== File đính kèm (ảnh / video / file bất kỳ Zalo cho gửi) =====
 const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']);
 
+// Kiểm tra lại các file đính kèm đã lưu (mở lại app): file còn không, kích thước bao nhiêu
+ipcMain.handle('files:check', async (_e, paths) => (Array.isArray(paths) ? paths : []).slice(0, 50).map((p) => {
+  try { const st = fs.statSync(String(p)); return { path: String(p), exists: st.isFile(), size: st.size }; }
+  catch { return { path: String(p), exists: false, size: 0 }; }
+}));
 ipcMain.handle('dialog:pickAttachments', async (event) => {
   const { dialog } = require('electron');
   const win = BrowserWindow.fromWebContents(event.sender) || undefined;
@@ -2280,12 +2924,63 @@ ipcMain.handle('dialog:pickAttachments', async (event) => {
     ],
   });
   if (res.canceled) return [];
+  // Chép 1 bản vào thư mục của app: file gốc bị xoá / đổi tên / chuyển chỗ thì chiến dịch vẫn gửi đủ
   return res.filePaths.map((p) => {
+    const kept = keepAttachmentCopy(p);
+    if (kept) return kept;
     let size = 0;
     try { size = fs.statSync(p).size; } catch {}
     return { path: p, name: path.basename(p), size };
   });
 });
+
+// ---------------------------------------------------------------------
+// Bản sao file đính kèm: <gốc>/data/attachments/<mã>/<tên file gốc>
+// ---------------------------------------------------------------------
+const ATTACH_DIR = path.join(STORAGE_ROOT, 'data', 'attachments');
+const ATTACH_COPY_MAX = 300 * 1024 * 1024;
+function isKeptAttachment(p) {
+  const root = path.resolve(ATTACH_DIR).toLowerCase() + path.sep;
+  return path.resolve(String(p || '')).toLowerCase().startsWith(root);
+}
+function keepAttachmentCopy(p) {
+  try {
+    if (!p || !fs.existsSync(p)) return null;
+    const abs = path.resolve(p);
+    const st = fs.statSync(abs);
+    if (!st.isFile()) return null;
+    if (isKeptAttachment(abs)) { try { const now = new Date(); fs.utimesSync(path.dirname(abs), now, now); } catch {} return { path: abs, name: path.basename(abs), size: st.size }; }
+    if (st.size > ATTACH_COPY_MAX) return { path: abs, name: path.basename(abs), size: st.size }; // quá lớn: dùng file gốc
+    const id = require('crypto').createHash('sha1').update(`${abs.toLowerCase()}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 12);
+    const dir = path.join(ATTACH_DIR, id);
+    const dest = path.join(dir, path.basename(abs));
+    if (!fs.existsSync(dest)) { fs.mkdirSync(dir, { recursive: true }); fs.copyFileSync(abs, dest); }
+    else { const now = new Date(); try { fs.utimesSync(dir, now, now); } catch {} }
+    return { path: dest, name: path.basename(abs), size: st.size };
+  } catch (e) {
+    console.warn('[Đính kèm] Không chép được file', e?.message || e);
+    return null;
+  }
+}
+// Dọn bản sao không dùng tới trong 120 ngày (mỗi lần dùng lại là làm mới mốc thời gian)
+setTimeout(() => {
+  try {
+    const cut = Date.now() - 120 * 86400000;
+    for (const d of fs.readdirSync(ATTACH_DIR)) {
+      const p = path.join(ATTACH_DIR, d);
+      try { if (fs.statSync(p).mtimeMs < cut) fs.rmSync(p, { recursive: true, force: true }); } catch {}
+    }
+  } catch {}
+}, 90 * 1000);
+// Danh sách file -> bản sao trong app (null = file không còn trên máy)
+ipcMain.handle('files:keep', async (_e, paths) => (Array.isArray(paths) ? paths.slice(0, 50) : []).map(p => keepAttachmentCopy(p)));
+// File đính kèm không còn trên máy -> KHÔNG gửi gì (tránh khách nhận chữ mà thiếu ảnh)
+function missingAttachments(list) {
+  return (Array.isArray(list) ? list : []).filter(p => !p || !fs.existsSync(p)).map(p => path.basename(String(p || '')));
+}
+function missingFilesResult(names) {
+  return { success: false, status: 'missing_files', missing: names, error: `Không thấy file đính kèm trên máy: ${names.join(', ')} (đã bị xoá, đổi tên hoặc chuyển chỗ). Chưa gửi gì cho người này.` };
+}
 
 // zca-js cần kích thước ảnh -> đọc bằng nativeImage và truyền dạng Buffer; video/file khác truyền đường dẫn
 function buildAttachmentSources(filePaths) {
@@ -2546,6 +3241,12 @@ let sentLedgerTimer = null;
 function loadSentLedger() {
   if (sentLedger) return sentLedger;
   try { sentLedger = JSON.parse(vault.readText(SENT_LEDGER_FILE)) || {}; } catch { sentLedger = {}; }
+  // Dọn lỗi ghi nhầm cho người nhận trong khi thật ra tài khoản gửi bị Zalo hạn chế (bản cũ) -> những người này được gửi lại
+  let fixed = 0;
+  for (const e of Object.values(sentLedger)) {
+    for (const k of ['x', 'xm']) if (e && Array.isArray(e[k]) && /cấm|hạn chế|khoá|khóa/i.test(String(e[k][2] || '')) && isAccountBlocked(e[k][2])) { delete e[k]; fixed++; }
+  }
+  if (fixed) { console.log(`[SoDaGui] Đã bỏ ${fixed} lỗi ghi nhầm do tài khoản gửi bị hạn chế`); setTimeout(() => saveSentLedgerSoon(), 0); }
   return sentLedger;
 }
 function writeSentLedgerNow() {
@@ -2585,7 +3286,7 @@ function ledgerFind(keys, kind, days) {
     const rec = led[k]?.[kind];
     if (rec && rec[0] >= minAt && (!best || rec[0] > best[0])) best = rec;
   }
-  return best ? { at: best[0], accountId: best[1] } : null;
+  return best ? { at: best[0], accountId: best[1], reason: best[2] || '' } : null;
 }
 function ledgerRecord(keys, kind, accountId, name) {
   if (!keys.length) return;
@@ -2597,6 +3298,55 @@ function ledgerRecord(keys, kind, accountId, name) {
     if (name) e.n = String(name).slice(0, 60);
   }
   saveSentLedgerSoon();
+}
+// Nhớ cả số LỖI để hôm sau không tìm lại trên Zalo (đỡ tốn lượt tìm số, tránh bị khoá tìm số):
+//   'x'  = số điện thoại không có Zalo / chặn tìm kiếm (chỉ khoá theo số)
+//   'xm' = tìm thấy nhưng không nhắn được (chặn tin người lạ...)
+// Chỉ nhớ lỗi "cố định"; lỗi mạng / phiên / bị khoá tạm thì không nhớ. Nhớ tối đa 30 ngày (có thể đã đăng ký Zalo sau đó).
+const FAIL_SKIP_MAX_DAYS = 30;
+const TRANSIENT_ERR = /mạng|network|timeout|timed out|ECONN|ENOTFOUND|EAI_AGAIN|socket|fetch failed|\b50[234]\b|phiên|session|đăng nhập|login|quá nhiều|quá nhanh|thử lại|try again|too many|bất thường|giới hạn|limit|file|tệp|đính kèm/i;
+// Lỗi của CHÍNH TÀI KHOẢN GỬI (bị cấm nhắn người lạ, bị hạn chế / khoá tính năng): không phải lỗi người nhận.
+// -> không ghi vào sổ lỗi người nhận, báo app dừng dùng tài khoản này.
+const ACCOUNT_BLOCK_RE = /bạn đang bị (cấm|hạn chế|khoá|khóa|tạm khoá|tạm khóa)|tài khoản (của bạn )?(đang |đã )?(bị )?(hạn chế|khoá|khóa|cấm|tạm khoá|tạm khóa)|(tạm )?(khoá|khóa|hạn chế|cấm) (sử dụng )?tính năng|bị (cấm|hạn chế) (gửi|nhắn|kết bạn)/i;
+const isAccountBlocked = (msg) => ACCOUNT_BLOCK_RE.test(String(msg || ''));
+const blockNotifiedAt = new Map();
+function accountBlockedResult(accountId, msg, extra = {}) {
+  const id = String(accountId || '');
+  const name = (() => { try { return accountNameOfUid(id.replace(/^zacc-/, '')) || id; } catch { return id; } })();
+  console.warn(`[ZCA-JS] ⛔ Tài khoản ${name} bị Zalo hạn chế: ${msg}`);
+  if (Date.now() - (blockNotifiedAt.get(id) || 0) > 30 * 60000) {
+    blockNotifiedAt.set(id, Date.now());
+    try { new Notification({ title: `Zalo đang hạn chế tài khoản ${name}`, body: `${msg}\nApp đã dừng gửi bằng tài khoản này.` }).show(); } catch {}
+  }
+  return { success: false, status: 'account_blocked', accountBlocked: true, error: `Zalo báo: ${msg}`, ...extra };
+}
+function failSkipDays(days) { return !days ? 0 : days < 0 ? FAIL_SKIP_MAX_DAYS : Math.min(days, FAIL_SKIP_MAX_DAYS); }
+function isPermanentFail(msg) { return !TRANSIENT_ERR.test(String(msg || '')) && !isAccountBlocked(msg); }
+function ledgerRecordFail(keys, kind, accountId, reason) {
+  if (!keys.length) return;
+  const led = loadSentLedger();
+  const now = Date.now();
+  for (const k of keys) {
+    const e = led[k] || (led[k] = {});
+    e[kind] = [now, String(accountId || ''), String(reason || '').slice(0, 120)];
+  }
+  saveSentLedgerSoon();
+}
+function ledgerFindFail(keys, days) {
+  const d = failSkipDays(days);
+  if (!d) return null;
+  const a = ledgerFind(keys, 'x', d), b = ledgerFind(keys, 'xm', d);
+  return a && b ? (a.at >= b.at ? a : b) : (a || b);
+}
+function failBeforeResult(hit, userName, userId) {
+  const d = new Date(hit.at);
+  const when = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+  return {
+    success: false, status: 'failed', skippedFailed: true, fast: true,
+    failedBefore: { at: hit.at, accountId: hit.accountId, reason: hit.reason },
+    userName, userId,
+    error: `Bỏ qua: ngày ${when} đã thử nhưng lỗi "${hit.reason || 'không gửi được'}" — không tìm lại (app nhớ ${FAIL_SKIP_MAX_DAYS} ngày)`,
+  };
 }
 function sentBeforeResult(hit, kind, userName, userId, fast = false) {
   const d = new Date(hit.at);
@@ -2658,7 +3408,7 @@ ipcMain.handle('ledger:lookup', async (_e, items) => {
   const out = [];
   for (const it of Array.isArray(items) ? items : []) {
     const keys = ledgerKeys({ accUid: it?.accountId ? accountUidOf(it.accountId) : '', uid: it?.uid ? String(it.uid) : '', phone: it?.phone });
-    out.push({ m: ledgerFind(keys, 'm', -1), f: ledgerFind(keys, 'f', -1) });
+    out.push({ m: ledgerFind(keys, 'm', -1), f: ledgerFind(keys, 'f', -1), x: ledgerFind(keys, 'x', FAIL_SKIP_MAX_DAYS), xm: ledgerFind(keys, 'xm', FAIL_SKIP_MAX_DAYS) });
   }
   return out;
 });
@@ -2666,6 +3416,7 @@ ipcMain.handle('ledger:lookup', async (_e, items) => {
 ipcMain.handle('zalo:sendFriendRequest', async (event, options) => {
   { const lb = licenseBlocked(); if (lb) return lb; }
   const { accountId, phone, uid, name, message, privateMessage, attachments, excludeUids, blockedUids } = options || {};
+  { const miss = missingAttachments(attachments); if (miss.length) return missingFilesResult(miss); }
   if (!phone && !uid) return { success: false, status: 'failed', error: 'Thiếu số điện thoại hoặc UID' };
   const skipSentDays = Number(options?.skipSentDays) || 0;
 
@@ -2674,6 +3425,8 @@ ipcMain.handle('zalo:sendFriendRequest', async (event, options) => {
     const preKeys = ledgerKeys({ ownerUid: uid ? accountUidOf(options?.uidOwner || accountId) : '', origUid: uid ? String(uid) : '', phone: uid ? '' : phone });
     const preHit = ledgerFind(preKeys, 'f', skipSentDays);
     if (preHit) return sentBeforeResult(preHit, 'f', name || '', uid || '', true);
+    const preNoZalo = !uid ? ledgerFind(preKeys, 'x', failSkipDays(skipSentDays)) : null;
+    if (preNoZalo) return failBeforeResult(preNoZalo, name || '', '');
 
     const api = await getZaloApiSession(accountId);
     if (!api) return { success: false, status: 'failed', error: 'Chưa có phiên Zalo đăng nhập' };
@@ -2700,6 +3453,7 @@ ipcMain.handle('zalo:sendFriendRequest', async (event, options) => {
       if (limited) return limited;
       const code = err?.code;
       if (code === 216 || String(err?.message || '').includes('không tồn tại')) {
+        if (!effUid) ledgerRecordFail(preKeys, 'x', accountId, 'số chưa có Zalo hoặc chặn tìm kiếm');
         return { success: false, status: 'failed', error: 'Số điện thoại chưa kích hoạt Zalo hoặc chặn tìm kiếm' };
       }
       return { success: false, status: 'failed', error: err?.message || 'Không tìm thấy người dùng trên Zalo' };
@@ -2707,6 +3461,7 @@ ipcMain.handle('zalo:sendFriendRequest', async (event, options) => {
     }
 
     if (!user || !user.uid) {
+      if (!effUid) ledgerRecordFail(preKeys, 'x', accountId, 'không tìm thấy Zalo với số này');
       return { success: false, status: 'failed', error: 'Không tìm thấy tài khoản Zalo với số này' };
     }
 
@@ -2826,6 +3581,7 @@ ipcMain.handle('zalo:sendFriendRequest', async (event, options) => {
           message: 'Đã chấp nhận kết bạn (người dùng đã gửi lời mời trước đó)'
         };
       }
+      if (isAccountBlocked(err?.message)) return accountBlockedResult(accountId, err.message, { userName: targetName, userId: targetUid });
       return {
         success: false,
         status: 'failed',
@@ -2874,6 +3630,7 @@ ipcMain.handle('zalo:sendCampaignMessage', async (event, options) => {
   { const lb = licenseBlocked(); if (lb) return lb; }
   const { accountId, phone, uid, name, message, attachments, blockedUids } = options || {};
   const hasFiles = Array.isArray(attachments) && attachments.length > 0;
+  { const miss = missingAttachments(attachments); if (miss.length) return missingFilesResult(miss); }
   if ((!phone && !uid) || (!String(message || '').trim() && !hasFiles)) return { success: false, status: 'failed', error: 'Thiếu số điện thoại/UID hoặc nội dung tin nhắn' };
   const skipSentDays = Number(options?.skipSentDays) || 0;
 
@@ -2882,6 +3639,8 @@ ipcMain.handle('zalo:sendCampaignMessage', async (event, options) => {
     const preKeys = ledgerKeys({ ownerUid: uid ? accountUidOf(options?.uidOwner || accountId) : '', origUid: uid ? String(uid) : '', phone: uid ? '' : phone });
     const preHit = ledgerFind(preKeys, 'm', skipSentDays);
     if (preHit) return sentBeforeResult(preHit, 'm', name || '', uid || '', true);
+    const preFail = ledgerFindFail(preKeys, skipSentDays);
+    if (preFail) return failBeforeResult(preFail, name || '', uid || '');
 
     const api = await getZaloApiSession(accountId);
     if (!api) return { success: false, status: 'failed', error: 'Chưa có phiên Zalo đăng nhập' };
@@ -2905,11 +3664,14 @@ ipcMain.handle('zalo:sendCampaignMessage', async (event, options) => {
       } else {
       const limited = detectLookupLimit(err);
       if (limited) return limited;
+      if (isAccountBlocked(err?.message)) return accountBlockedResult(accountId, err.message);
+      if (!effUid && isPermanentFail(err?.message)) ledgerRecordFail(preKeys, 'x', accountId, 'số chưa có Zalo hoặc chặn tìm kiếm');
       return { success: false, status: 'failed', error: 'Số điện thoại chưa kích hoạt Zalo hoặc chặn tìm kiếm' };
       }
     }
 
     if (!user || !user.uid) {
+      if (!effUid) ledgerRecordFail(preKeys, 'x', accountId, 'không tìm thấy Zalo với số này');
       return { success: false, status: 'failed', error: 'Không tìm thấy tài khoản Zalo với số này' };
     }
 
@@ -2931,6 +3693,8 @@ ipcMain.handle('zalo:sendCampaignMessage', async (event, options) => {
     const fullKeys = [...new Set([...preKeys, ...ledgerKeys({ gid, accUid: accountUidOf(accountId), uid: targetUid, phone })])];
     const hit = ledgerFind(fullKeys, 'm', skipSentDays);
     if (hit) return sentBeforeResult(hit, 'm', targetName, targetUid);
+    const failHit = ledgerFind(fullKeys, 'xm', failSkipDays(skipSentDays));
+    if (failHit) return failBeforeResult(failHit, targetName, targetUid);
 
     // Strict Backend Duplicate Check: Prevent sending multiple campaign messages to the same user
     const dedupeKey = campaignDedupeKey(options, targetUid);
@@ -2972,12 +3736,15 @@ ipcMain.handle('zalo:sendCampaignMessage', async (event, options) => {
         message: `Đã gửi tin nhắn tới ${targetName}`
       };
     } catch (err) {
+      const why = err?.message || 'Không thể gửi tin nhắn (có thể chặn người lạ)';
+      if (isAccountBlocked(why)) return accountBlockedResult(accountId, why, { userName: targetName, userId: targetUid });
+      if (isPermanentFail(why)) ledgerRecordFail(fullKeys, 'xm', accountId, String(why).slice(0, 100));
       return {
         success: false,
         status: 'failed',
         userName: targetName,
         userId: targetUid,
-        error: err?.message || 'Không thể gửi tin nhắn (có thể chặn người lạ)'
+        error: why
       };
     }
   } catch (err) {
@@ -3086,6 +3853,42 @@ async function pageOldEvents(api, eventName, request, idOf, onBatch, maxPages = 
   return { pages, total };
 }
 
+// Trợ lý AI: mỗi lần bộ nghe kết nối lại (mở app, đóng khung chat Zalo Web...) lấy bù tin chat 1-1 gần đây
+// để sổ nhớ của từng khách không bị hổng. Chỉ ghép vào lịch sử, không trả lời các tin này.
+const aiBackfillAt = new Map();
+async function backfillAiThreads(uid) {
+  uid = String(uid || '');
+  try {
+    if (!aiKb.getAuto(uid).enabled) return;
+    const api = activeZcaApis.get(uid);
+    if (Date.now() - (aiBackfillAt.get(uid) || 0) < 5 * 60 * 1000) {
+      if (api && !isZaloWebOpen(uid)) autoReply.resumePending(uid, api, String(api.getContext()?.uid || uid));
+      return;
+    }
+    aiBackfillAt.set(uid, Date.now());
+    if (!api || !api.listener || isZaloWebOpen(uid)) return;
+    const { ThreadType } = require('zca-js');
+    const myUid = String(api.getContext()?.uid || uid);
+    const since = Date.now() - 3 * 86400000;
+    let added = 0, seen = 0;
+    await pageOldEvents(api, 'old_messages',
+      (lastId) => api.listener.requestOldMessages(ThreadType.User, lastId),
+      (msg) => msg?.data?.msgId,
+      (msgs, type) => {
+        if (type !== ThreadType.User) return 0;
+        seen += msgs.length;
+        const recent = msgs.filter(m => (Number(m?.data?.ts) || 0) >= since);
+        const n = autoReply.mergeOld(uid, recent, myUid);
+        added += n;
+        return n;
+      }, 30);
+    console.log(`[AutoReply] Bù tin chat 1-1 UID ${uid}: đọc ${seen} tin, ghép thêm ${added} tin vào sổ nhớ khách`);
+    autoReply.resumePending(uid, api, myUid);
+  } catch (e) {
+    console.warn('[AutoReply] Bù tin chat 1-1 lỗi:', e?.message || e);
+  }
+}
+
 async function backfillGroupHistory(uid, { force = false } = {}) {
   uid = String(uid || '');
   const st = backfillState.get(uid) || {};
@@ -3114,6 +3917,7 @@ async function backfillGroupHistory(uid, { force = false } = {}) {
             const ts = Number(d.ts) || 0;
             if (!gid) continue;
             groups.add(gid);
+            relay.onMessage(uid, msg, myUid, { backfill: true });
             if (ts && ts < oldest) oldest = ts;
             out.msgs++;
             if (from && from !== myUid && from !== '0') {
@@ -3176,29 +3980,41 @@ ipcMain.handle('zalo:backfillGroupHistory', async (event, options) => {
 });
 
 // getGroupInfo với quá nhiều nhóm một lúc bị Zalo trả "Tham số không hợp lệ" -> chia lô 40 nhóm
+// Các lô chạy song song 4 lô một lúc (trước đây chạy lần lượt -> tài khoản nhiều nhóm chờ rất lâu)
 async function getGroupInfoBatched(api, groupIds) {
   const gridMap = {};
-  for (let i = 0; i < groupIds.length; i += 40) {
-    try {
-      const res = await api.getGroupInfo(groupIds.slice(i, i + 40));
-      Object.assign(gridMap, res?.gridInfoMap || {});
-    } catch (e) {
-      console.warn('[getGroupInfo batch]', e.message);
+  const chunks = [];
+  for (let i = 0; i < groupIds.length; i += 40) chunks.push(groupIds.slice(i, i + 40));
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const ids = chunks[next++];
+      try {
+        const res = await api.getGroupInfo(ids);
+        Object.assign(gridMap, res?.gridInfoMap || {});
+      } catch (e) {
+        console.warn('[getGroupInfo batch]', e.message);
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, chunks.length) }, worker));
   return gridMap;
 }
 
 ipcMain.handle('zalo:getRealGroups', async (event, accountId) => {
   try {
+    const t0 = Date.now();
     const api = await getZaloApiSession(accountId);
     if (!api) return { success: false, error: 'Chưa có phiên Zalo đăng nhập' };
+    const t1 = Date.now();
 
     const allGroupsRes = await api.getAllGroups().catch(() => ({ gridVerMap: {} }));
     const groupIds = Object.keys(allGroupsRes?.gridVerMap || {});
     if (groupIds.length === 0) return { success: true, groups: [] };
+    const t2 = Date.now();
 
     const gridMap = await getGroupInfoBatched(api, groupIds);
+    console.log(`[ZCA-JS getRealGroups] ${groupIds.length} nhóm: phiên ${t1 - t0}ms, danh sách ${t2 - t1}ms, thông tin ${Date.now() - t2}ms`);
 
     const groups = groupIds.map(id => {
       const g = gridMap[id] || {};

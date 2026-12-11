@@ -13,7 +13,7 @@
   const ACTIONS = {
     approve: 'Duyệt', extend: 'Gia hạn', lock: 'Khoá', unlock: 'Mở khoá', update: 'Sửa thông tin',
     user_signup: 'Đăng ký mới', desktop_login: 'Đăng nhập app', device_added: 'Thêm máy', device_removed: 'Gỡ máy',
-    user_deleted: 'Xoá khách', admin_login: 'Quản trị đăng nhập', admin_login_denied: 'Quản trị bị từ chối',
+    user_deleted: 'Xoá khách', set_ai: 'Cài đặt Trợ lý AI', admin_login: 'Quản trị đăng nhập', admin_login_denied: 'Quản trị bị từ chối',
     admin_google_ok: 'Quản trị qua bước Google', admin_2fa_failed: 'Nhập sai mã 2 bước', admin_login_recovery: 'Đăng nhập bằng mã khôi phục',
     session_device_mismatch: 'Phiên bị chép sang máy khác', session_shared: 'Nghi chia sẻ tài khoản', session_new_country: 'Dùng app từ quốc gia mới',
     rate_limited: 'Bị chặn vì gọi quá nhanh', set_min_version: 'Đặt bản app tối thiểu', backup_manual: 'Sao lưu thủ công', backup_auto: 'Sao lưu tự động',
@@ -178,6 +178,7 @@
     if (name === 'users') loadUsers();
     if (name === 'logs') loadLogs();
     if (name === 'security') loadSecurity();
+    if (name === 'ai') loadAi();
   }
   $$('.tabs button').forEach(b => b.addEventListener('click', () => openTab(b.dataset.tab)));
   document.addEventListener('click', e => {
@@ -213,7 +214,7 @@
       <button class="btn small green" data-extend="${u.id}">Gia hạn 1 tháng</button><button class="btn small" data-open="${u.id}">Chi tiết</button></div>`).join('')
       : '<p class="empty">Không có khách nào sắp hết hạn.</p>';
     $('#plansCard').innerHTML = `<div style="grid-column:1/-1" class="card-head"><h2>Các gói</h2><span class="sub">Hết hạn: khoá gửi tin/kết bạn/quét nhóm, báo khách lưu dữ liệu trong ${graceDays} ngày, sau đó khoá hoàn toàn</span></div>` +
-      Object.entries(plans).map(([k, p]) => `<div class="plan"><h3>${esc(p.name)}</h3><div>${p.max_devices} máy tính · ${p.max_zalo} tài khoản Zalo</div><div class="sub">Thời hạn theo tháng</div></div>`).join('');
+      Object.entries(plans).map(([k, p]) => `<div class="plan"><h3>${esc(p.name)}</h3><div>${p.max_devices} máy tính · ${p.max_zalo} tài khoản Zalo</div><div class="sub">AI: ${p.ai_replies ?? 0} lượt trả lời · ${p.ai_images ?? 0} ảnh / tháng</div><div class="sub">Thời hạn theo tháng</div></div>`).join('');
   }
 
   // ---------- Khách hàng ----------
@@ -316,6 +317,7 @@
           <label>Hạn dùng (để trống = vĩnh viễn)<input id="dExpires" type="date" value="${toDateInput(u.expires_at)}"></label>
           <label>Số máy tính<input id="dDevices" type="number" min="1" value="${u.max_devices}"></label>
           <label>Số tài khoản Zalo tối đa<input id="dZalo" type="number" min="1" value="${u.max_zalo}"></label>
+          <label>Lượt AI/tháng (trống = theo gói ${plans[u.plan]?.ai_replies ?? ''})<input id="dAiQuota" type="number" min="0" value="${u.ai_quota ?? ''}"></label>
           <label>Số điện thoại<input id="dPhone" type="text" value="${esc(u.phone || '')}" placeholder="Liên hệ của khách"></label>
         </div>
         <label class="field" style="margin-top:10px">Ghi chú<textarea id="dNote" placeholder="Vd: đã chuyển khoản 15/11, gói tháng">${esc(u.note || '')}</textarea></label>
@@ -363,6 +365,8 @@
         if (devs !== u.max_devices) patch.max_devices = devs;
         if (zalo !== u.max_zalo) patch.max_zalo = zalo;
       }
+      const aq = $('#dAiQuota').value.trim();
+      if (aq !== String(u.ai_quota ?? '')) patch.ai_quota = aq === '' ? null : Number(aq);
       const exp = $('#dExpires').value;
       const newExp = exp ? new Date(exp + 'T23:59:59').getTime() : null;
       if (u.effective !== 'pending' && toDateInput(u.expires_at) !== exp) {
@@ -419,6 +423,48 @@
     $('#backupList').innerHTML = bk.backups.length
       ? `<table class="list"><thead><tr><th>Thời gian</th><th>Loại</th><th>Số khách</th><th></th></tr></thead><tbody>${bk.backups.map(b => `<tr><td>${fmtTime(b.created_at)}</td><td>${b.reason === 'thu-cong' ? 'Thủ công' : 'Tự động'}</td><td>${b.users ?? '—'}</td><td><a class="btn small" href="/api/admin/backups/download?key=${encodeURIComponent(b.key)}">Tải về</a></td></tr>`).join('')}</tbody></table>`
       : '<p class="empty">Chưa có bản sao lưu nào.</p>';
+  }
+  // ---------- Trợ lý AI (Google Gemini) ----------
+  async function loadAi() {
+    const d = await api('/api/admin/ai');
+    const tot = d.rows.reduce((t, r) => ({ i: t.i + r.input_tokens, o: t.o + r.output_tokens }), { i: 0, o: 0 });
+    const fmtTok = n => n >= 1e6 ? (n / 1e6).toFixed(2) + ' triệu' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
+    const known = id => d.models.some(m => m.id === id);
+    const TH = { minimal: 'Tối thiểu (một số model không hỗ trợ)', low: 'Thấp', medium: 'Vừa', high: 'Cao (kỹ nhất)' };
+    const thOpts = cur => (d.thinking_levels || []).map(t => `<option value="${t}" ${t === cur ? 'selected' : ''}>${TH[t] || t}</option>`).join('');
+    const modelOpts = (cur, extra = '') => extra + (known(cur) ? d.models : [{ id: cur, name: '' }, ...d.models])
+      .map(m => `<option value="${esc(m.id)}" ${m.id === cur ? 'selected' : ''}>${esc(m.id)}${m.name ? ' — ' + esc(m.name) : ''}</option>`).join('');
+    $('#aiBox').innerHTML = `
+      ${d.configured ? '' : '<p class="badge b-expired" style="display:inline-block">Chưa có khoá Gemini trên máy chủ — chạy lệnh: npx wrangler secret put GEMINI_API_KEY</p>'}
+      <p class="sub">Bộ não: <b>Google Gemini</b>, chia 2 phần: trả lời khách cần <b>nhanh</b>; đọc tài liệu/ảnh cần <b>chuẩn và kỹ</b>.</p>
+      <h3 style="margin:14px 0 6px">1. Trả lời khách (nhanh)</h3>
+      <div class="grid2">
+        <label>Model${d.models.length ? `<select id="aiModel">${modelOpts(d.model)}</select>` : `<input id="aiModel" value="${esc(d.model)}" placeholder="gemini-3.5-flash-lite">`}</label>
+        <label>Mức suy nghĩ<select id="aiThinking">${thOpts(d.thinking)}</select></label>
+      </div>
+      <p class="sub">Khuyên dùng: gemini-3.5-flash-lite, mức Thấp (dưới 1 giây mỗi câu). Quá 12 giây chưa trả lời sẽ tự chuyển sang flash-lite.</p>
+      <h3 style="margin:14px 0 6px">2. Nạp tài liệu &amp; mô tả ảnh (chuẩn, kỹ)</h3>
+      <div class="grid2">
+        <label>Model<select id="aiDocModel"><option value="auto" ${d.doc_model === 'auto' ? 'selected' : ''}>Tự chọn model mạnh nhất đang dùng được (khuyên dùng)</option>${d.models.length ? modelOpts(d.doc_model === 'auto' ? '' : d.doc_model).replace(/<option value="" [^>]*><\/option>/, '') : ''}</select></label>
+        <label>Mức suy nghĩ<select id="aiDocThinking">${thOpts(d.doc_thinking)}</select></label>
+      </div>
+      <p class="sub">"Tự chọn": thử lần lượt ${esc((d.doc_chain || []).join(' → '))}; model nào Google từ chối hoặc hết hạn mức thì tự xuống model kế tiếp.</p>
+      <div class="row" style="margin-top:10px">
+        <button class="btn small gold" id="aiSave">Lưu</button>
+        <button class="btn small ${d.enabled ? 'danger' : 'green'}" id="aiToggle">${d.enabled ? 'Tạm tắt AI cho mọi khách' : 'Bật lại AI'}</button>
+        <span class="sub">Có hiệu lực ngay, không cần khách cập nhật app.</span>
+      </div>`;
+    $('#aiUsage').innerHTML = d.rows.length
+      ? `<p class="sub">Tháng ${esc(d.month)} · tổng ${fmtTok(tot.i)} token vào, ${fmtTok(tot.o)} token ra (xem chi phí thật trong Google AI Studio)</p>
+        <table class="list"><thead><tr><th>Khách</th><th>Lượt trả lời</th><th>Ảnh</th><th>Token vào / ra</th></tr></thead><tbody>${d.rows.map(r => `<tr data-open="${r.user_id}"><td>${esc(r.name || r.email)}<div class="sub">${esc(r.email)}</div></td><td>${r.replies}${r.ai_quota != null ? ' / ' + r.ai_quota : (plans[r.plan] ? ' / ' + plans[r.plan].ai_replies : '')}</td><td>${r.images}</td><td>${fmtTok(r.input_tokens)} / ${fmtTok(r.output_tokens)}</td></tr>`).join('')}</tbody></table>`
+      : `<p class="empty">Tháng ${esc(d.month)} chưa có khách nào dùng Trợ lý AI.</p>`;
+    $('#aiSave').addEventListener('click', async () => {
+      try { await api('/api/admin/settings', { method: 'PATCH', body: { ai_model: $('#aiModel').value.trim(), ai_thinking: $('#aiThinking').value, ai_doc_model: $('#aiDocModel').value, ai_doc_thinking: $('#aiDocThinking').value } }); toast('Đã lưu'); loadAi(); } catch (err) { toast(err.message, true); }
+    });
+    $('#aiToggle').addEventListener('click', async () => {
+      if (d.enabled && !confirm('Tạm tắt Trợ lý AI cho tất cả khách?')) return;
+      try { await api('/api/admin/settings', { method: 'PATCH', body: { ai_enabled: !d.enabled } }); toast('Đã lưu'); loadAi(); } catch (err) { toast(err.message, true); }
+    });
   }
   function cmpVer(a, b) {
     const pa = String(a).split('.').map(n => parseInt(n, 10) || 0), pb = String(b).split('.').map(n => parseInt(n, 10) || 0);

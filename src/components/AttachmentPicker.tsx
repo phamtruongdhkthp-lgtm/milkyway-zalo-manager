@@ -3,6 +3,26 @@ import { Paperclip, X } from 'lucide-react';
 
 export interface PickedFile { path: string; name: string; size: number }
 
+/** Mở màn hình: chuyển file đính kèm đã lưu sang bản sao trong app (file gốc bị xoá/đổi chỗ vẫn gửi được);
+ *  file nào không còn trên máy thì bỏ ra và báo tên qua onMissing. */
+export function useKeepAttachments(files: PickedFile[], setFiles: (next: PickedFile[]) => void, onMissing?: (names: string[]) => void) {
+  React.useEffect(() => {
+    const api = (window as any).electronAPI;
+    if (!api?.keepFiles || !files.length) return;
+    api.keepFiles(files.map(f => f.path)).then((res: (PickedFile | null)[]) => {
+      const next: PickedFile[] = [], missing: string[] = [];
+      files.forEach((f, i) => { const k = res?.[i]; if (k) next.push({ ...f, path: k.path, size: k.size }); else missing.push(f.name); });
+      if (next.some((f, i) => f.path !== files[i]?.path) || next.length !== files.length) setFiles(next);
+      if (missing.length) onMissing?.(missing);
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+}
+
+/** Câu báo khi chiến dịch tạm dừng vì thiếu file đính kèm */
+export const missingFilesAlert = (err: string) =>
+  `${err}\n\nChiến dịch đã TẠM DỪNG để không gửi tin thiếu ảnh/file.\nVào phần đính kèm: bỏ file bị thiếu, chọn lại file (app sẽ tự giữ bản sao), rồi bấm Tiếp tục / chạy lại.`;
+
 const formatFileSize = (bytes: number) =>
   bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 

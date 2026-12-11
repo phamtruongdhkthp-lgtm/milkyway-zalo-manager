@@ -40,6 +40,7 @@
         <button role="tab" data-tab="users">Khách hàng</button>
         <button role="tab" data-tab="logs">Nhật ký</button>
         <button role="tab" data-tab="security">Bảo mật</button>
+        <button role="tab" data-tab="ai">Trợ lý AI</button>
       </nav>
       <div class="me">
         <span id="meEmail"></span>
@@ -103,6 +104,17 @@
           <div class="card-head"><h2>Sao lưu dữ liệu khách hàng</h2><button class="btn small gold" id="backupNow">Sao lưu ngay</button></div>
           <p class="sub">Tự sao lưu lúc 2 giờ sáng thứ Hai hằng tuần, giữ 8 bản gần nhất. Cloudflare cũng tự lưu lịch sử cơ sở dữ liệu để khôi phục khi cần.</p>
           <div id="backupList"></div>
+        </div>
+      </section>
+      <section id="tab-ai" class="tab" hidden>
+        <div class="card">
+          <div class="card-head"><h2>Cài đặt Trợ lý AI</h2></div>
+          <div id="aiBox"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Lượt dùng tháng này</h2></div>
+          <p class="sub">Máy chủ chỉ đếm lượt, không lưu nội dung tin nhắn hay tài liệu của khách.</p>
+          <div id="aiUsage"></div>
         </div>
       </section>
     </main>

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import VariableChips from '../VariableChips';
-import AttachmentPicker, { PickedFile } from '../AttachmentPicker';
+import AttachmentPicker, { PickedFile, useKeepAttachments, missingFilesAlert } from '../AttachmentPicker';
 import { 
   MessageSquareText, 
   Upload, 
@@ -29,6 +29,7 @@ import { parsePhoneListFromText, parseUidTarget } from '../../utils/phoneValidat
 import SkipSentControl, { useSkipSentDays, formatSentBefore } from '../SkipSentControl';
 import SavedListBar from '../SavedListBar';
 import { loadCurrentName, saveCurrentName, saveList, markListRun, nameFromFile, fmtListTime } from '../../utils/savedLists';
+import { usePersisted } from '../../utils/usePersisted';
 import { useProgressJob } from '../../utils/progressBus';
 import { renderPersonalizedMessage } from '../../utils/templateParser';
 import { MessageTask, ProcessingStatus } from '../../types';
@@ -69,8 +70,8 @@ export const MessagingCampaignView: React.FC = () => {
   const activeAccounts = accounts.filter(a => a.status === 'online' && a.isActive);
 
   // Form State (Mặc định để trống danh sách số điện thoại)
-  const [campaignName, setCampaignName] = useState<string>('Chiến dịch CSKH Tháng 11');
-  const [inputText, setInputText] = useState<string>('');
+  const [campaignName, setCampaignName] = usePersisted<string>('mc_campaign_name', 'Chiến dịch CSKH Tháng 11');
+  const [inputText, setInputText] = usePersisted<string>('mc_input_text', '');
   // Tên danh sách nhận tin: bắt buộc, lưu kèm danh sách để lần sau mở lại không bị nhầm
   const [listName, setListNameState] = useState<string>(() => loadCurrentName('mc'));
   const setListName = (n: string) => { setListNameState(n); saveCurrentName('mc', n); };
@@ -102,19 +103,28 @@ export const MessagingCampaignView: React.FC = () => {
       else api.saveStore?.('msg_templates', templates);
     }).catch(() => {}).finally(() => { templatesLoadedRef.current = true; });
   }, []);
-  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(() => templates[0]?.id || null);
+  const [activeTemplateId, setActiveTemplateId] = usePersisted<string | null>('mc_active_tpl', templates[0]?.id || null);
   const [templateEditMode, setTemplateEditMode] = useState<'none' | 'new' | 'rename'>('none');
   const [templateNameDraft, setTemplateNameDraft] = useState('');
 
-  const [messageTemplate, setMessageTemplate] = useState<string>(() => templates[0]?.content || '');
+  const [messageTemplate, setMessageTemplate] = usePersisted<string>('mc_msg_template', templates[0]?.content || '');
   const messageTemplateRef = useRef<HTMLTextAreaElement>(null);
-  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>(
+  // Tài khoản gửi: nhớ lựa chọn lần trước (chỉ tính các tài khoản đang online)
+  const [savedAccountIds, setSelectedAccountIds] = usePersisted<string[]>('mc_account_ids',
     activeAccounts.length > 0 ? [activeAccounts[0].id] : []
   );
-  const [delaySeconds, setDelaySeconds] = useState<number>(25);
-  const [maxPerDay, setMaxPerDay] = useState<number>(100);
-  const [voucherCode, setVoucherCode] = useState<string>('');
-  const [attachments, setAttachments] = useState<PickedFile[]>([]);
+  const selectedAccountIds = savedAccountIds.filter(id => activeAccounts.some(a => a.id === id));
+  const [delaySeconds, setDelaySeconds] = usePersisted<number>('mc_delay', 25);
+  const [maxPerDay, setMaxPerDay] = usePersisted<number>('mc_max_per_day', 100);
+  const [voucherCode, setVoucherCode] = usePersisted<string>('mc_voucher', '');
+  // File đính kèm: lưu lại (đường dẫn) để tắt/mở app vẫn còn; mở lại thì kiểm tra file còn trên máy không
+  const ATTACH_KEY = 'milkyway_zalo_v2_mc_attachments';
+  const [attachments, setAttachments] = useState<PickedFile[]>(() => {
+    try { const v = JSON.parse(localStorage.getItem(ATTACH_KEY) || '[]'); return Array.isArray(v) ? v.filter((f: any) => f && f.path) : []; } catch { return []; }
+  });
+  useEffect(() => { try { localStorage.setItem(ATTACH_KEY, JSON.stringify(attachments)); } catch {} }, [attachments]);
+  // Mở lại: chuyển sang bản sao trong app (file gốc bị xoá/đổi chỗ vẫn gửi được); file đã mất thì bỏ ra và báo
+  useKeepAttachments(attachments, setAttachments, names => addLog('warning', 'File đính kèm không còn trên máy', `Đã bỏ ${names.length} file vì đã bị xoá/đổi chỗ: ${names.join(', ')}. Chọn lại nếu cần.`));
   const attachmentsAtLaunchRef = useRef<string[]>([]);
   const [skipFriends, setSkipFriends] = useState<boolean>(() => { try { return localStorage.getItem('milkyway_zalo_v2_mc_skip_friends') === '1'; } catch { return false; } });
   const skipFriendsAtLaunchRef = useRef(false);
@@ -148,6 +158,7 @@ export const MessagingCampaignView: React.FC = () => {
   const sentUidsInRunRef = useRef<Set<string>>(new Set());
   // Zalo tạm khoá tìm số: theo từng tài khoản, tới mốc thời gian nào
   const limitedUntilByAccRef = useRef<Map<string, number>>(new Map());
+  const blockedAccRef = useRef<Set<string>>(new Set()); // tài khoản bị Zalo cấm / hạn chế trong lần chạy này
   const [limitedUntil, setLimitedUntil] = useState(0);
   const [limitedMessage, setLimitedMessage] = useState('');
   const [nextDueAt, setNextDueAt] = useState(0);
@@ -157,6 +168,50 @@ export const MessagingCampaignView: React.FC = () => {
   useEffect(() => {
     setParseReport(parsePhoneListFromText(inputText));
   }, [inputText]);
+
+  // Dọn danh sách: xoá các số đã nhắn (theo Sổ đã gửi) và các số lần trước bị lỗi (chưa có Zalo / chặn tin người lạ)
+  const [cleaning, setCleaning] = useState(false);
+  const handleCleanList = async () => {
+    const eapi = (window as any).electronAPI;
+    if (!eapi?.lookupSentLedger) { alert('Bản app này chưa hỗ trợ dọn danh sách.'); return; }
+    const lines = inputText.split(/\r?\n/);
+    // mỗi dòng -> người nhận (nếu dòng hợp lệ)
+    const targets = lines.map(l => {
+      const c = parsePhoneListFromText(l).validContacts[0];
+      if (!c) return null;
+      const ut = parseUidTarget(c.phone);
+      return ut ? (ut.owner ? { accountId: ut.owner, uid: ut.uid, phone: '' } : null) : { accountId: '', uid: '', phone: c.phone };
+    });
+    const idx = targets.map((t, i) => (t ? i : -1)).filter(i => i >= 0);
+    if (!idx.length) { alert('Danh sách chưa có số hợp lệ.'); return; }
+    setCleaning(true);
+    try {
+      const res: any[] = await eapi.lookupSentLedger(idx.map(i => targets[i]));
+      const minAt = skipSentDays > 0 ? Date.now() - skipSentDays * 86400000 : 0;
+      const drop = new Set<number>();
+      let nSent = 0, nFail = 0;
+      idx.forEach((li, k) => {
+        const r = res?.[k] || {};
+        if (r.m && r.m.at >= minAt) { drop.add(li); nSent++; }
+        else if (r.x || r.xm) { drop.add(li); nFail++; }
+      });
+      if (!drop.size) { alert('Không có số nào cần dọn: chưa ai trong danh sách đã nhận tin hoặc bị lỗi trước đó.'); return; }
+      const keep = lines.filter((_, i) => !drop.has(i));
+      const ok = window.confirm(
+        `Xoá ${drop.size} số khỏi danh sách "${listName || 'chưa đặt tên'}":\n` +
+        `• ${nSent} số đã nhận tin${skipSentDays > 0 ? ` trong ${skipSentDays} ngày qua` : ''}\n` +
+        `• ${nFail} số lần trước bị lỗi (chưa có Zalo / chặn tìm kiếm / chặn tin người lạ, nhớ 30 ngày)\n\n` +
+        `Còn lại ${idx.length - drop.size} số. Danh sách đã lưu cũng được cập nhật. Tiếp tục?`
+      );
+      if (!ok) return;
+      const text = keep.join('\n');
+      setInputText(text);
+      if (listName.trim()) saveList('mc', listName, text, parsePhoneListFromText(text).validContacts.length);
+      addLog('info', 'Dọn danh sách gửi tin', `Đã xoá ${nSent} số đã nhận tin và ${nFail} số lỗi khỏi danh sách "${listName}". Còn ${idx.length - drop.size} số.`);
+    } catch (e: any) {
+      alert('Lỗi khi dọn danh sách: ' + (e?.message || e));
+    } finally { setCleaning(false); }
+  };
 
   const handlePhoneFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -293,6 +348,7 @@ export const MessagingCampaignView: React.FC = () => {
     templateAtLaunchRef.current = messageTemplate;
     voucherAtLaunchRef.current = voucherCode.trim();
     for (const [id, t] of Array.from(limitedUntilByAccRef.current.entries())) if (t <= Date.now()) limitedUntilByAccRef.current.delete(id);
+    blockedAccRef.current.clear();
     setLimitedUntil(0);
     setLimitedMessage('');
     attachmentsAtLaunchRef.current = attachments.map(f => f.path);
@@ -433,7 +489,8 @@ export const MessagingCampaignView: React.FC = () => {
     if (sendAccountIdQuota && !uidOwner) {
       const nowTs = Date.now();
       const ids = selectedAccountIdsRef.current.length ? selectedAccountIdsRef.current : [sendAccountIdQuota];
-      const free = [sendAccountIdQuota, ...ids.filter(id => id !== sendAccountIdQuota)].find(id => (limitedUntilByAccRef.current.get(id) || 0) <= nowTs && pickAccountWithQuota(id) === id);
+      const free = [sendAccountIdQuota, ...ids.filter(id => id !== sendAccountIdQuota)].find(id => !blockedAccRef.current.has(id) && (limitedUntilByAccRef.current.get(id) || 0) <= nowTs && pickAccountWithQuota(id) === id);
+      if (!free && ids.every(id => blockedAccRef.current.has(id))) { pausedRef.current = true; setIsPaused(true); return; }
       if (!free) {
         const until = Math.min(...ids.map(id => limitedUntilByAccRef.current.get(id) || nowTs));
         setLimitedUntil(until);
@@ -497,6 +554,21 @@ export const MessagingCampaignView: React.FC = () => {
       inFlightRef.current = null;
       lastProcessedRef.current = lockKey;
 
+      if (res?.status === 'account_blocked') {
+        // Zalo cấm / hạn chế TÀI KHOẢN GỬI: không dùng tài khoản này nữa trong lần chạy; người này gửi lại bằng tài khoản khác
+        blockedAccRef.current.add(sendAccountId);
+        lastProcessedRef.current = null;
+        const accName = accountsRef.current.find(a => a.id === sendAccountId)?.name || sendAccountId;
+        const others = (selectedAccountIdsRef.current.length ? selectedAccountIdsRef.current : [sendAccountId]).filter(id => !blockedAccRef.current.has(id));
+        updateTask(currentIndex, { error: `Tài khoản ${accName} bị Zalo hạn chế${others.length ? ', chuyển tài khoản khác' : ''}` });
+        addLog('error', 'Tài khoản bị Zalo hạn chế', `${accName}: ${res.error || ''}. ${others.length ? `Đã ngừng dùng tài khoản này, gửi tiếp bằng ${others.length} tài khoản còn lại.` : 'Không còn tài khoản nào gửi được -> ĐÃ TẠM DỪNG chiến dịch.'}`, sendAccountId);
+        if (others.length) { setRetryTick(x => x + 1); return; }
+        pausedRef.current = true;
+        setIsPaused(true);
+        setTimeout(() => alert(`Zalo đang hạn chế tài khoản ${accName}:\n${res.error || ''}\n\nChiến dịch đã TẠM DỪNG. Nên nghỉ tài khoản này 1–2 ngày (hoặc chọn tài khoản khác) rồi bấm Tiếp tục.`), 0);
+        return;
+      }
+
       if (res?.status === 'rate_limited') {
         const until = Math.max(Number(res.retryAt) || 0, Date.now() + 60000) + 60000;
         limitedUntilByAccRef.current.set(sendAccountId, until);
@@ -506,6 +578,17 @@ export const MessagingCampaignView: React.FC = () => {
         const accName = accountsRef.current.find(a => a.id === sendAccountId)?.name || sendAccountId;
         addLog('warning', 'Zalo tạm khoá tìm số điện thoại', `Tài khoản ${accName} bị khoá tìm số tới ${new Date(until).toLocaleTimeString('vi-VN')}. App tự dừng, đổi tài khoản khác nếu có, hoặc chờ tới giờ rồi chạy tiếp. Zalo báo: ${res.error || ''}`, sendAccountId);
         setRetryTick(x => x + 1);
+        return;
+      }
+
+      if (res?.status === 'missing_files') {
+        // Thiếu file đính kèm: chưa gửi gì cho người này -> tạm dừng, bấm Tiếp tục sẽ gửi lại đúng người này
+        lastProcessedRef.current = null;
+        pausedRef.current = true;
+        setIsPaused(true);
+        updateTask(currentIndex, { error: 'Tạm dừng: thiếu file đính kèm' });
+        addLog('error', 'Thiếu file đính kèm — đã tạm dừng chiến dịch nhắn tin', `${res.error || ''} Chọn lại file rồi bấm Tiếp tục.`);
+        setTimeout(() => alert(missingFilesAlert(String(res.error || ''))), 0);
         return;
       }
 
@@ -535,6 +618,8 @@ export const MessagingCampaignView: React.FC = () => {
         addLog(res?.attachmentError ? 'warning' : 'success', 'Gửi tin chiến dịch', `Đã gửi tin nhắn thật tới ${realUserName} (${targetPhone})${fileNote}`, sendAccountId);
       } else if (newStatus === 'already_sent') {
         addLog('info', 'Bỏ qua tin trùng', `${targetPhone}: ${errorMsg || 'Đã nhận tin gần đây'}`, sendAccountId);
+      } else if (res?.skippedFailed) {
+        addLog('info', 'Bỏ qua số lỗi hôm trước', `${targetPhone}: ${errorMsg || ''}`, sendAccountId);
       } else {
         addLog('warning', 'Tin chiến dịch không gửi được', `${targetPhone}: ${errorMsg || 'Thất bại'}`, sendAccountId);
       }
@@ -581,6 +666,8 @@ export const MessagingCampaignView: React.FC = () => {
 
   const handleResumeCampaign = () => {
     pausedRef.current = false;
+    blockedAccRef.current.clear(); // anh/chị bấm Tiếp tục: thử lại cả tài khoản từng bị hạn chế
+    attachmentsAtLaunchRef.current = attachments.map(f => f.path); // tiếp tục với file đính kèm hiện tại (vd vừa chọn lại)
     // Task hiện tại đã có kết quả (xong trong lúc tạm dừng) -> chờ nốt thời gian giãn cách còn lại rồi mới gửi số kế tiếp
     const idx = currentIndex;
     const t = tasksRef.current[idx];
@@ -714,8 +801,19 @@ export const MessagingCampaignView: React.FC = () => {
                 <FileText className="w-4 h-4 text-[#D4AF37]" />
                 <span>Danh sách số điện thoại nhận tin (TXT / Nhập trực tiếp)</span>
               </label>
-              <span className="text-[11px] text-emerald-400 font-mono font-medium">
-                {parseReport.validContacts.length} số hợp lệ
+              <span className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCleanList}
+                  disabled={isProcessing || cleaning || !parseReport.validContacts.length}
+                  title="Xoá khỏi danh sách các số đã nhận tin và các số lần trước bị lỗi, để lần chạy sau bắt đầu ngay từ người chưa gửi"
+                  className="px-2 py-0.5 rounded-md border border-[#D4AF37]/40 text-[11px] font-semibold text-[#F5E08F] hover:bg-[#D4AF37]/10 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  {cleaning ? 'Đang dọn…' : '🧹 Dọn số đã gửi / số lỗi'}
+                </button>
+                <span className="text-[11px] text-emerald-400 font-mono font-medium">
+                  {parseReport.validContacts.length} số hợp lệ
+                </span>
               </span>
             </div>
             <div className="mb-2">
@@ -901,7 +999,7 @@ export const MessagingCampaignView: React.FC = () => {
               <AttachmentPicker
                 files={attachments}
                 onChange={setAttachments}
-                disabled={isProcessing}
+                disabled={isProcessing && !isPaused}
                 hint="Ảnh, video hoặc file bất kỳ. Gửi ngay sau tin chữ tới từng người; có thể chỉ gửi file mà không cần chữ."
               />
             </div>
@@ -969,12 +1067,12 @@ export const MessagingCampaignView: React.FC = () => {
             <div>
               <div className="flex justify-between text-[11px] mb-1">
                 <span className="text-slate-300">Giãn cách giữa mỗi số (tìm số + gửi):</span>
-                <span className="font-bold text-[#D4AF37] font-mono">{delaySeconds} giây / số</span>
+                <span className="font-bold text-[#D4AF37] font-mono">{delaySeconds} giây / số{delaySeconds >= 60 ? ` (≈ ${Math.floor(delaySeconds / 60)} phút${delaySeconds % 60 ? ` ${delaySeconds % 60}s` : ""})` : ""}</span>
               </div>
               <input
                 type="range"
                 min="15"
-                max="120"
+                max="300"
                 step="5"
                 value={delaySeconds}
                 onChange={e => setDelaySeconds(Number(e.target.value))}

@@ -28,7 +28,9 @@ import { downloadTxtFile, buildReportTxt, STATUS_LABELS } from '../../utils/txtF
 import { parsePhoneListFromText, normalizeVietnamesePhone, parseUidTarget } from '../../utils/phoneValidator';
 import SkipSentControl, { useSkipSentDays, formatSentBefore } from '../SkipSentControl';
 import SavedListBar from '../SavedListBar';
+import { useKeepAttachments, missingFilesAlert } from '../AttachmentPicker';
 import { loadCurrentName, saveCurrentName, saveList, markListRun, nameFromFile, fmtListTime } from '../../utils/savedLists';
+import { usePersisted } from '../../utils/usePersisted';
 import { useProgressJob } from '../../utils/progressBus';
 import { renderPersonalizedMessage } from '../../utils/templateParser';
 import { FriendRequestTask, ProcessingStatus } from '../../types';
@@ -40,18 +42,20 @@ export const FriendRequestView: React.FC = () => {
   const activeAccounts = accounts.filter(a => a.status === 'online' && a.isActive);
 
   // Input states (Mặc định để trống, không lưu số ảo)
-  const [inputText, setInputText] = useState<string>('');
+  const [inputText, setInputText] = usePersisted<string>('fr_input_text', '');
   // Tên danh sách: bắt buộc, lưu kèm danh sách để lần sau mở lại không bị nhầm
   const [listName, setListNameState] = useState<string>(() => loadCurrentName('fr'));
   const setListName = (n: string) => { setListNameState(n); saveCurrentName('fr', n); };
   const listNameInputRef = useRef<HTMLInputElement>(null);
 
-  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>(
+  // Tài khoản gửi: nhớ lựa chọn lần trước (chỉ tính các tài khoản đang online)
+  const [savedAccountIds, setSelectedAccountIds] = usePersisted<string[]>('fr_account_ids',
     activeAccounts.length > 0 ? [activeAccounts[0].id] : []
   );
+  const selectedAccountIds = savedAccountIds.filter(id => activeAccounts.some(a => a.id === id));
 
   const greetingRef = useRef<HTMLTextAreaElement>(null);
-  const [greetingMessage, setGreetingMessage] = useState<string>(
+  const [greetingMessage, setGreetingMessage] = usePersisted<string>('fr_greeting',
     '{Chào|Xin chào} {danh_xung} {ten_khach_hang}! Mình kết nối trên Zalo để tiện trao đổi thông tin hợp tác nhé ạ.'
   );
 
@@ -66,13 +70,14 @@ export const FriendRequestView: React.FC = () => {
   const privateAtLaunchRef = useRef('');
 
   // File đính kèm gửi kèm sau lời mời kết bạn
-  const [attachments, setAttachments] = useState<{ path: string; name: string; size: number }[]>([]);
+  const [attachments, setAttachments] = usePersisted<{ path: string; name: string; size: number }[]>('fr_attachments', []);
   // Sổ đã gửi: bỏ qua người đã được gửi lời mời trong N ngày (qua mọi tài khoản, qua nhiều ngày)
   const [skipSentDays, setSkipSentDays] = useSkipSentDays('fr_skip_sent_days');
   const skipSentAtLaunchRef = useRef(0);
   // "Bỏ qua khách đã kết bạn": mặc định bật, nhớ lựa chọn lần gần nhất
   const [skipFriends, setSkipFriends] = useState<boolean>(() => { try { return localStorage.getItem('milkyway_zalo_v2_fr_skip_friends') !== '0'; } catch { return true; } });
   const skipFriendsAtLaunchRef = useRef(true);
+  useKeepAttachments(attachments, setAttachments, names => addLog('warning', 'File đính kèm không còn trên máy', `Đã bỏ ${names.length} file vì đã bị xoá/đổi chỗ: ${names.join(', ')}. Chọn lại nếu cần.`));
   const handlePickAttachments = async () => {
     const api = (window as any).electronAPI;
     if (!api?.pickAttachments) {
@@ -89,8 +94,8 @@ export const FriendRequestView: React.FC = () => {
   const formatFileSize = (bytes: number) =>
     bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
-  const [delaySeconds, setDelaySeconds] = useState<number>(20);
-  const [maxPerDay, setMaxPerDay] = useState<number>(35);
+  const [delaySeconds, setDelaySeconds] = usePersisted<number>('fr_delay', 20);
+  const [maxPerDay, setMaxPerDay] = usePersisted<number>('fr_max_per_day', 35);
 
   // Analysis state
   const [parseReport, setParseReport] = useState(() => parsePhoneListFromText(inputText));
@@ -229,6 +234,7 @@ export const FriendRequestView: React.FC = () => {
     sentPhonesInRunRef.current = new Set();
     sentUidsInRunRef.current = new Set();
     for (const [id, t] of Array.from(limitedUntilByAccRef.current.entries())) if (t <= Date.now()) limitedUntilByAccRef.current.delete(id);
+    blockedAccRef.current.clear();
     setLimitedUntil(0);
     setLimitedMessage('');
     greetingAtLaunchRef.current = greetingMessage;
@@ -277,6 +283,7 @@ export const FriendRequestView: React.FC = () => {
   const sentUidsInRunRef = useRef<Set<string>>(new Set());
   // Zalo tạm khoá tìm số: theo từng tài khoản, tới mốc thời gian nào
   const limitedUntilByAccRef = useRef<Map<string, number>>(new Map());
+  const blockedAccRef = useRef<Set<string>>(new Set()); // tài khoản bị Zalo cấm / hạn chế trong lần chạy này
   const [limitedUntil, setLimitedUntil] = useState(0);
   const [limitedMessage, setLimitedMessage] = useState('');
   const [nextDueAt, setNextDueAt] = useState(0);
@@ -372,7 +379,8 @@ export const FriendRequestView: React.FC = () => {
     if (sendAccountIdQuota && !uidOwner) {
       const nowTs = Date.now();
       const ids = selectedAccountIdsRef.current.length ? selectedAccountIdsRef.current : [sendAccountIdQuota];
-      const free = [sendAccountIdQuota, ...ids.filter(id => id !== sendAccountIdQuota)].find(id => (limitedUntilByAccRef.current.get(id) || 0) <= nowTs && pickAccountWithQuota(id) === id);
+      const free = [sendAccountIdQuota, ...ids.filter(id => id !== sendAccountIdQuota)].find(id => !blockedAccRef.current.has(id) && (limitedUntilByAccRef.current.get(id) || 0) <= nowTs && pickAccountWithQuota(id) === id);
+      if (!free && ids.every(id => blockedAccRef.current.has(id))) { pausedRef.current = true; setIsPaused(true); return; }
       if (!free) {
         const until = Math.min(...ids.map(id => limitedUntilByAccRef.current.get(id) || nowTs));
         setLimitedUntil(until);
@@ -445,6 +453,21 @@ export const FriendRequestView: React.FC = () => {
       inFlightRef.current = null;
       lastProcessedRef.current = lockKey;
 
+      if (res?.status === 'account_blocked') {
+        // Zalo cấm / hạn chế TÀI KHOẢN GỬI: không dùng tài khoản này nữa trong lần chạy; người này gửi lại bằng tài khoản khác
+        blockedAccRef.current.add(sendAccountId);
+        lastProcessedRef.current = null;
+        const accName = accountsRef.current.find(a => a.id === sendAccountId)?.name || sendAccountId;
+        const others = (selectedAccountIdsRef.current.length ? selectedAccountIdsRef.current : [sendAccountId]).filter(id => !blockedAccRef.current.has(id));
+        updateTask(currentIndex, { error: `Tài khoản ${accName} bị Zalo hạn chế${others.length ? ', chuyển tài khoản khác' : ''}` });
+        addLog('error', 'Tài khoản bị Zalo hạn chế', `${accName}: ${res.error || ''}. ${others.length ? `Đã ngừng dùng tài khoản này, kết bạn tiếp bằng ${others.length} tài khoản còn lại.` : 'Không còn tài khoản nào gửi được -> ĐÃ TẠM DỪNG chiến dịch.'}`, sendAccountId);
+        if (others.length) { setRetryTick(x => x + 1); return; }
+        pausedRef.current = true;
+        setIsPaused(true);
+        setTimeout(() => alert(`Zalo đang hạn chế tài khoản ${accName}:\n${res.error || ''}\n\nChiến dịch đã TẠM DỪNG. Nên nghỉ tài khoản này 1–2 ngày (hoặc chọn tài khoản khác) rồi bấm Tiếp tục.`), 0);
+        return;
+      }
+
       if (res?.status === 'rate_limited') {
         const until = Math.max(Number(res.retryAt) || 0, Date.now() + 60000) + 60000; // chờ thêm 1 phút cho chắc
         limitedUntilByAccRef.current.set(sendAccountId, until);
@@ -454,6 +477,17 @@ export const FriendRequestView: React.FC = () => {
         const accName = accountsRef.current.find(a => a.id === sendAccountId)?.name || sendAccountId;
         addLog('warning', 'Zalo tạm khoá tìm số điện thoại', `Tài khoản ${accName} bị khoá tìm số tới ${new Date(until).toLocaleTimeString('vi-VN')}. App tự dừng, đổi tài khoản khác nếu có, hoặc chờ tới giờ rồi chạy tiếp. Zalo báo: ${res.error || ''}`, sendAccountId);
         setRetryTick(x => x + 1);
+        return;
+      }
+
+      if (res?.status === 'missing_files') {
+        // Thiếu file đính kèm: chưa gửi gì cho người này -> tạm dừng, bấm Tiếp tục sẽ gửi lại đúng người này
+        lastProcessedRef.current = null;
+        pausedRef.current = true;
+        setIsPaused(true);
+        updateTask(currentIndex, { error: 'Tạm dừng: thiếu file đính kèm' });
+        addLog('error', 'Thiếu file đính kèm — đã tạm dừng kết bạn', `${res.error || ''} Chọn lại file rồi bấm Tiếp tục.`);
+        setTimeout(() => alert(missingFilesAlert(String(res.error || ''))), 0);
         return;
       }
 
@@ -526,6 +560,8 @@ export const FriendRequestView: React.FC = () => {
 
   const handleResume = () => {
     pausedRef.current = false;
+    blockedAccRef.current.clear(); // anh/chị bấm Tiếp tục: thử lại cả tài khoản từng bị hạn chế
+    attachmentsAtLaunchRef.current = attachments.map(f => f.path); // tiếp tục với file đính kèm hiện tại (vd vừa chọn lại)
     const idx = currentIndex;
     const t = tasksRef.current[idx];
     if (t && t.status !== 'pending' && inFlightRef.current === null) {
@@ -740,12 +776,12 @@ export const FriendRequestView: React.FC = () => {
             <div>
               <div className="flex justify-between text-[11px] mb-1">
                 <span className="text-slate-300">Giãn cách giữa mỗi số (tìm số + gửi):</span>
-                <span className="font-bold text-[#D4AF37] font-mono">{delaySeconds} giây / số</span>
+                <span className="font-bold text-[#D4AF37] font-mono">{delaySeconds} giây / số{delaySeconds >= 60 ? ` (≈ ${Math.floor(delaySeconds / 60)} phút${delaySeconds % 60 ? ` ${delaySeconds % 60}s` : ""})` : ""}</span>
               </div>
               <input
                 type="range"
                 min="10"
-                max="120"
+                max="300"
                 step="5"
                 value={delaySeconds}
                 onChange={e => setDelaySeconds(Number(e.target.value))}
@@ -839,7 +875,7 @@ export const FriendRequestView: React.FC = () => {
             <button
               type="button"
               onClick={handlePickAttachments}
-              disabled={isProcessing}
+              disabled={isProcessing && !isPaused}
               className="px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-white/10 hover:border-[#D4AF37]/50 text-xs font-semibold text-slate-200 flex items-center space-x-1.5 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Paperclip className="w-3.5 h-3.5 text-[#D4AF37]" />
@@ -859,7 +895,7 @@ export const FriendRequestView: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setAttachments(prev => prev.filter(x => x.path !== f.path))}
-                    disabled={isProcessing}
+                    disabled={isProcessing && !isPaused}
                     className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-red-300 cursor-pointer"
                     title="Bỏ file này"
                   >
